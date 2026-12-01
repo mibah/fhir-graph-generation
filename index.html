@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FHIR Graph Generation</title>
+<meta name="description" content="Learning What Matters in FHIR Graph Generation for Synthetic Patient Trajectories. IEEE Access, 2026. Paper, code and key results.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:ital,wght@0,400;0,500;0,700;0,800;1,400&display=swap" rel="stylesheet">
+<style>
+/* VOICE  research project page: precise, calm, a little proud
+   IDEA   a metro map: each patient trajectory is a line, encounters are stations, codes branch off
+   PICTURE the hero draws a synthetic patient being generated station by station, hazard stream underneath
+   COLOUR white / night ink, metro blue for diagnoses, amber for procedures, red for the end terminus
+   TYPE   Figtree 800 for display, Figtree for text
+   LAYOUT title and links across the top, generation figure full width beneath, then bands */
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#0e1116);--ink:light-dark(#11141a,#eef1f6);--mute:light-dark(#596170,#9aa4b4);
+--rule:light-dark(#e2e6ed,#262d38);--panel:light-dark(#f1f5fc,#151b25);--soft:light-dark(#c9d3e3,#3a4556);
+--blue:light-dark(#0a5cff,#5b8fff);--amber:light-dark(#c98500,#d6960c);--red:light-dark(#e6261f,#ff5a4f);
+--s1:light-dark(#cddcff,#1f3566);--s2:light-dark(#8db0ff,#2f5bc0);--s3:light-dark(#3f7bff,#5b8fff);--s4:light-dark(#0a3fb8,#a9c4ff);
+--onblue:#ffffff;--deep:light-dark(#0a5cff,#173a8f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px;scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Figtree,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+a{color:inherit}
+.wrap{max-width:1240px;margin:0 auto}
+.band{padding-block:clamp(36px,5vw,72px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.tint{background:var(--panel)}
+h1,h2,h3{font-weight:800;letter-spacing:-.02em;line-height:1.08;margin:0;text-wrap:balance}
+h1{font-size:clamp(30px,4.6vw,52px);max-width:22ch}
+h2{font-size:clamp(26px,3.2vw,38px);max-width:26ch;margin-bottom:14px}
+h3{font-size:20px;line-height:1.25;margin-bottom:8px}
+p{margin:0 0 14px;max-width:68ch}
+.lead{font-size:19px;line-height:1.5;max-width:62ch}
+.mute{color:var(--mute)}
+.small{font-size:14px}
+sup{font-size:11px;line-height:0}
+/* nav */
+nav{display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;padding-block:14px;border-bottom:1px solid var(--rule);background:var(--bg)}
+nav b{font-weight:800;margin-right:auto;font-size:17px}
+nav a{text-decoration:none;font-weight:500;padding:8px 0;color:var(--mute)}
+nav a:hover,nav a:focus-visible{color:var(--ink)}
+@media(min-width:900px){nav{position:sticky;top:0;z-index:5}}
+/* hero */
+.hero{padding-bottom:0}
+.authors{margin:20px 0 4px;font-size:17px;max-width:80ch;line-height:1.7}
+.authors span{white-space:nowrap}
+.aff{font-size:14px;color:var(--mute);max-width:110ch;line-height:1.55}
+.venue{margin-top:10px;font-weight:700}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin:22px 0 6px}
+.btn{display:inline-flex;align-items:center;gap:9px;min-height:44px;padding:0 20px;border-radius:999px;background:var(--ink);color:var(--bg);font-weight:700;text-decoration:none;border:2px solid var(--ink);font-size:16px;cursor:pointer;font-family:inherit}
+.btn.alt{background:transparent;color:var(--ink)}
+.btn:hover{background:var(--blue);border-color:var(--blue);color:var(--onblue)}
+.btn:focus-visible,button:focus-visible,a:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.btn svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.legend{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:14px;color:var(--mute);margin:26px 0 0}
+.legend i{display:inline-block;vertical-align:-2px;margin-right:7px;width:13px;height:13px;border-radius:50%}
+.lg-d{background:var(--blue)}.lg-p{border:3px solid var(--amber)}.lg-h{border-radius:2px!important;background:var(--red);width:8px!important}.lg-e{border-radius:3px!important;background:var(--red)}.lg-s{border:3.5px solid var(--ink);background:var(--bg)}
+.fig{position:relative;min-height:340px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.herofig{height:390px;margin-top:6px}
+#hero-svg{transition:opacity .45s}
+#hero-svg.fade{opacity:0}
+#hero-svg text{font:700 13px Figtree,system-ui,sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+#hero-svg .lbl{font-weight:500;fill:var(--mute)}
+.bb{stroke:var(--ink);stroke-width:7;stroke-linecap:round}
+.grow{stroke-dasharray:var(--l);animation:grow .45s ease-out both}
+@keyframes grow{from{stroke-dashoffset:var(--l)}to{stroke-dashoffset:0}}
+.nw{animation:pop .5s .2s cubic-bezier(.3,1.5,.6,1) both;transform-box:fill-box;transform-origin:center}
+@keyframes pop{from{opacity:0;transform:scale(.4)}to{opacity:1;transform:none}}
+.capbar{display:flex;flex-wrap:wrap;gap:12px 28px;align-items:center;justify-content:space-between;border-top:1px solid var(--rule);padding:14px 0 0}
+.capbar p{margin:0;font-size:14px;color:var(--mute);max-width:80ch}
+.tldr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px 56px;align-items:start}
+.tldr .lead{margin:0}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5em,1fr));gap:18px;border-top:3px solid var(--ink);padding-top:16px}
+.figs b{display:block;font-size:clamp(26px,3vw,34px);font-weight:800;letter-spacing:-.02em;line-height:1.1;white-space:nowrap}
+.figs span{font-size:14px;color:var(--mute)}
+/* bottlenecks */
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px;margin-top:26px}
+.three>div{background:var(--bg);border:1px solid var(--rule);border-radius:14px;padding:22px}
+.three svg{width:100%;height:96px;display:block;margin-bottom:16px}
+.three p{font-size:15.5px;margin:0}
+.tag{display:inline-block;font-size:14px;font-weight:700;color:var(--blue);margin-bottom:4px}
+.collapse{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0 0;font-size:14px}
+.chip{display:inline-block;padding:3px 10px;border-radius:999px;border:1.5px solid var(--soft);white-space:nowrap;font-weight:500}
+.chip.on{background:var(--blue);border-color:var(--blue);color:var(--onblue)}
+/* method */
+.seg{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 18px}
+.seg button{min-height:44px;padding:0 18px;border-radius:999px;border:2px solid var(--rule);background:var(--bg);color:var(--ink);font:600 15.5px Figtree,system-ui,sans-serif;cursor:pointer}
+.seg button:hover{border-color:var(--ink)}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#arch{display:block;width:100%;min-width:900px;height:auto}
+#arch text{font:600 16px Figtree,system-ui,sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:5px}
+#arch .m{font-weight:400;fill:var(--mute)}
+#arch .ln{fill:none;stroke-width:9;stroke-linecap:round;stroke-linejoin:round}
+#arch .g{transition:opacity .35s}
+#arch .base,#arch .skip,#arch .retr{opacity:0}
+#arch[data-v=baseline] .base,#arch[data-v=skip] .skip,#arch[data-v=skipretr] .skip,#arch[data-v=retrieval] .retr,#arch[data-v=skipretr] .retr{opacity:1}
+#arch[data-v=baseline] .dual,#arch[data-v=retrieval] .dense,#arch[data-v=skipretr] .dense{opacity:0}
+.vinfo{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:20px 48px;border-top:1px solid var(--rule);padding-top:18px;margin-top:8px}
+.vinfo p{margin:0}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.kv b{display:block;font-size:26px;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
+.kv span{font-size:13.5px;color:var(--mute);line-height:1.35;display:block}
+.eqs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px 40px;margin-top:34px}
+.eqs div{border-left:3px solid var(--blue);padding-left:14px}
+.eqs code{font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:block;margin:6px 0;overflow-wrap:anywhere}
+/* results */
+.res{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.4fr);gap:24px 56px;padding-block:40px;border-top:1px solid var(--rule)}
+.res:first-of-type{border-top:0}
+.res.wide{grid-template-columns:minmax(0,1fr)}
+.res.wide>div:first-child{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.4fr);gap:0 56px}
+.res.wide>div:first-child h3{grid-row:span 3}
+.res h3{font-size:24px;letter-spacing:-.01em;line-height:1.2}
+.res p{font-size:16px}
+.ch{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;column-gap:16px;align-items:center}
+.ch .l{font-size:15px;white-space:nowrap}
+.ch .v{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;font-size:15px}
+.ch .h{font-size:13.5px;color:var(--mute);padding-bottom:6px}
+.trk{position:relative;height:34px}
+.trk::before{content:"";position:absolute;left:0;right:0;top:50%;border-top:1px solid var(--rule)}
+.dot{position:absolute;top:50%;width:14px;height:14px;border-radius:50%;transform:translate(-50%,-50%);background:var(--soft);border:2px solid var(--bg);cursor:default}
+.dot.a{background:var(--blue)}
+.dot.o{background:var(--bg);border:2.5px solid var(--mute)}
+.dot.k{background:var(--ink)}
+.ref{position:absolute;top:0;bottom:0;border-left:2px dashed var(--ink)}
+.zero{position:absolute;top:0;bottom:0;border-left:1.5px solid var(--mute)}
+.bar{position:absolute;top:9px;height:16px;background:var(--soft);border-radius:0 4px 4px 0}
+.bar.a{background:var(--blue)}
+.bar.neg{border-radius:4px 0 0 4px}
+.conn{position:absolute;top:50%;height:3px;transform:translateY(-50%);background:var(--soft)}
+.ci{position:absolute;top:50%;height:4px;transform:translateY(-50%);background:var(--s2);border-radius:2px}
+.ax{position:relative;height:22px;font-size:13px;color:var(--mute)}
+.ax span{position:absolute;transform:translateX(-50%);white-space:nowrap;top:2px}
+.note{font-size:13.5px;color:var(--mute);margin-top:10px}
+.stk{display:flex;height:22px;border-radius:4px;overflow:hidden}
+.stk i{display:block;height:100%;border-right:2px solid var(--bg)}
+.stk i:last-child{border-right:0}
+.keys{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13.5px;color:var(--mute);margin-bottom:10px}
+.keys i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.tri{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:26px}
+.tri h4{margin:0 0 6px;font-size:15px}
+.mat{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.mx{display:grid;grid-template-columns:4.2em repeat(12,minmax(0,1fr));gap:3px;font-size:13px;align-items:center}
+.mx i{display:block;aspect-ratio:1;border-radius:3px;background:var(--panel)}
+.mx i.d{background:var(--blue)}.mx i.p{background:var(--amber)}.mx i.x{background:var(--mute)}
+.mx .rl{white-space:nowrap}
+.mx .gone{color:var(--mute);text-decoration:line-through}
+/* takeaways */
+.tk{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:26px 48px;margin-top:22px}
+.tk div{border-top:3px solid var(--ink);padding-top:12px}
+.tk p{font-size:15.5px;margin:0}
+.lim{margin-top:34px}
+.lim summary{cursor:pointer;font-weight:700;min-height:44px;display:flex;align-items:center}
+.lim ul{margin:6px 0 0;padding-left:20px;max-width:80ch}
+.lim li{margin-bottom:6px}
+/* cite */
+.cite{background:var(--deep);color:var(--onblue)}
+.cite h2{color:var(--onblue)}
+.cite .row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;gap:14px}
+pre{overflow-x:auto;background:rgba(0,0,0,.22);color:#fff;border-radius:12px;padding:20px;font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:18px 0 0}
+.cite .btn{background:#fff;color:#0a2a7a;border-color:#fff}
+.cite .btn:hover{background:transparent;color:#fff}
+.cite .btn:focus-visible{outline-color:#fff}
+footer{font-size:14px;color:var(--mute)}
+footer .wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px 40px}
+footer b{color:var(--ink);display:block;margin-bottom:4px}
+#tip{position:fixed;z-index:20;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13.5px;font-weight:500;padding:6px 10px;border-radius:8px;max-width:260px;line-height:1.35}
+@media(max-width:860px){.tldr,.res,.vinfo,.res.wide>div:first-child{grid-template-columns:minmax(0,1fr)}.res.wide>div:first-child h3{grid-row:auto;margin-bottom:8px}.three{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.herow{display:flex;flex-direction:column}.herow h1{order:0}.herow .pic{order:1}.herow .meta{order:2;margin-top:22px;border-top:1px solid var(--rule)}.herow .legend{margin-top:16px}nav b{flex-basis:100%}.herofig{height:360px}.mat{grid-template-columns:minmax(0,1fr)}.ch .l{font-size:14px;white-space:normal;max-width:8.5em;line-height:1.25}.kv b{font-size:22px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.grow,.nw{animation:none}#hero-svg,#arch .g{transition:none}}
+</style>
+</head>
+<body>
+<nav class="band" style="padding-block:12px" aria-label="Sections">
+  <b>FHIR graph generation</b>
+  <a href="#overview">Overview</a><a href="#method">Method</a><a href="#results">Results</a><a href="#takeaways">Takeaways</a><a href="#cite">Cite</a>
+</nav>
+
+<header class="band hero">
+  <div class="wrap herow">
+    <h1>Learning What Matters in FHIR Graph Generation for Synthetic Patient Trajectories</h1>
+    <div class="meta">
+    <p class="authors">
+      <span>Mikel Bahn<sup>1</sup>,</span> <span>Bahadir Eryilmaz<sup>1</sup>,</span> <span>Henning Schäfer<sup>1,2</sup>,</span> <span>Ahmad Idrissi-Yaghir<sup>1</sup>,</span> <span>Mohamed Albahri<sup>3</sup>,</span> <span>Kamyar Hartmann<sup>1</sup>,</span> <span>Katarzyna Borys<sup>1</sup>,</span> <span>René Hosch<sup>1</sup>,</span> <span>Georg Lodde<sup>4</sup>,</span> <span>Elisabeth Livingstone<sup>4</sup>,</span> <span>Christoph M. Friedrich<sup>3,5</sup>,</span> <span>Felix Nensa<sup>1,6</sup></span>
+    </p>
+    <p class="aff"><sup>1</sup>Institute for Artificial Intelligence in Medicine, University Hospital Essen; <sup>2</sup>Institute for Transfusion Medicine, University Hospital Essen; <sup>3</sup>Department of Computer Science, Dortmund University of Applied Sciences and Arts; <sup>4</sup>Department of Dermatology, University Hospital Essen; <sup>5</sup>IMIBE, University Hospital Essen; <sup>6</sup>Institute of Diagnostic and Interventional Radiology and Neuroradiology, University Hospital Essen</p>
+    <p class="venue">IEEE Access, vol. 14, 2026</p>
+    <div class="btns">
+      <a class="btn" href="https://doi.org/10.1109/ACCESS.2026.3730637"><svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h8M9 17h8"/></svg>Paper</a>
+      <a class="btn" href="https://github.com/mibah/fhir-graph-generation"><svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16"/></svg>Code</a>
+      <a class="btn alt" href="#cite"><svg viewBox="0 0 24 24"><path d="M7 7h4v4c0 3-1 5-4 6M15 7h4v4c0 3-1 5-4 6"/></svg>BibTeX</a>
+    </div>
+    </div>
+    <div class="pic">
+    <div class="legend" aria-hidden="true">
+      <span><i class="lg-s"></i>encounter</span><span><i class="lg-d"></i>diagnosis, ICD-10-GM</span><span><i class="lg-p"></i>procedure, OPS</span><span><i class="lg-h"></i>hazard p(end)</span><span><i class="lg-e"></i>end of trajectory</span>
+    </div>
+    <div class="fig herofig"><svg id="hero-svg" role="img" aria-label="Animation: a synthetic melanoma patient trajectory is generated encounter by encounter. Each encounter sprouts diagnosis and procedure codes, while a hazard bar below rises until the trajectory ends."></svg></div>
+    <div class="capbar">
+      <p>How the model generates a patient: one encounter per step, each with its codes, while a separate hazard stream decides when the trajectory ends. Illustrative and synthetic, using codes from the melanoma vocabulary.</p>
+      <button class="btn alt" id="resample" type="button"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg>Sample another patient</button>
+    </div>
+    </div>
+  </div>
+</header>
+
+<section class="band" id="overview">
+  <div class="wrap tldr">
+    <div>
+      <h2>Rare codes are learned when they recur in a pattern, not just when they are frequent</h2>
+      <p class="lead">We generate synthetic longitudinal patient records as FHIR graphs: encounters linked to diagnoses and procedures, exactly as the clinical record references them. A variational graph autoencoder with a dual-stream decoder learns them. What it reproduces depends on structure: codes that recur, follow each other and appear in consistent contexts are learned; isolated events are not.</p>
+    </div>
+    <div>
+      <div class="figs">
+        <div><b>3,231</b><span>melanoma patients</span></div>
+        <div><b>52,905</b><span>encounters</span></div>
+        <div><b>942</b><span>ICD-10-GM and OPS codes</span></div>
+        <div><b>1998–2026</b><span>University Hospital Essen</span></div>
+      </div>
+      <p class="small mute" style="margin-top:16px">Each patient is a directed graph. Encounter nodes form a temporal backbone; every encounter connects to its conditions and procedures in a star; a terminal node marks the end. The relations come from typed FHIR references, so they are observed, not inferred.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band tint" aria-labelledby="bn">
+  <div class="wrap">
+    <h2 id="bn">Three bottlenecks stand between the record and a faithful synthetic patient</h2>
+    <p>Each one limits what can be learned about the long tail of clinical codes, and each needs a different fix.</p>
+    <div class="three">
+      <div>
+        <svg viewBox="0 0 220 96" aria-hidden="true" id="d-data"></svg>
+        <span class="tag">Data</span>
+        <h3>Power laws and redundant hierarchies dilute the signal</h3>
+        <p>Even 1.78M hospital encounters leave 29.4% of codes in five encounters or fewer. Nested codes split one concept into many labels, so we prune hierarchies and restrict to a disease cohort.</p>
+        <div class="collapse" aria-label="Hierarchy pruning example"><span class="chip">C43.11</span><span class="chip">C43.1</span><span class="chip">C43</span><span aria-hidden="true">⟶</span><span class="chip on">C43.1</span></div>
+      </div>
+      <div>
+        <svg viewBox="0 0 220 96" aria-hidden="true" id="d-arch"></svg>
+        <span class="tag">Architecture</span>
+        <h3>Encoder capacity decides what gets compressed</h3>
+        <p>A whole trajectory is pooled into one latent vector z. Too much capacity memorises patients, too little blurs them. A constrained encoder keeps recurring structure and drops idiosyncrasies.</p>
+      </div>
+      <div>
+        <svg viewBox="0 0 220 96" aria-hidden="true" id="d-train"></svg>
+        <span class="tag">Training</span>
+        <h3>Patient signal fades along long decoders</h3>
+        <p>If z only initialises the decoder, its influence thins out over dozens of encounters and the head falls back to population statistics. Skip connections and direct latent access keep it present.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="method">
+  <div class="wrap">
+    <h2>A graph encoder, one latent patient, and a decoder that runs on two lines</h2>
+    <p>Graph attention reads each encounter, attention pooling and a GRU compress the trajectory into z. The decoder then separates when to stop from what to generate. Switch between the variants we compare.</p>
+    <div class="seg" role="group" aria-label="Model variant">
+      <button type="button" data-v="baseline" aria-pressed="false">Baseline</button>
+      <button type="button" data-v="dual" aria-pressed="true">Dual stream</button>
+      <button type="button" data-v="skip" aria-pressed="false">+ Skip</button>
+      <button type="button" data-v="retrieval" aria-pressed="false">+ Retrieval</button>
+      <button type="button" data-v="skipretr" aria-pressed="false">Skip + retrieval</button>
+    </div>
+    <div class="scroll">
+      <svg id="arch" viewBox="0 0 1110 300" data-v="dual" role="img" aria-label="Architecture diagram drawn as a metro map. Patient graph, graph attention, encounter pooling and trajectory GRU lead to the latent z. From z, a structure stream predicts codes and a hazard stream predicts the end of the trajectory.">
+        <path class="ln" d="M60 170H700" stroke="var(--ink)"/>
+        <g class="g dual">
+          <path class="ln" d="M700 170L760 110H1080" stroke="var(--blue)"/>
+          <path class="ln" d="M700 170L760 230H1080" stroke="var(--red)"/>
+          <text x="772" y="140">structure stream</text>
+          <text x="772" y="212">hazard stream</text>
+          <text x="1080" y="264" text-anchor="end">p<tspan font-size="12" dy="4">end</tspan><tspan dy="-4">(t), position-aware</tspan></text>
+        </g>
+        <g class="g base">
+          <path class="ln" d="M700 170H880L940 110H1080" stroke="var(--blue)"/>
+          <path class="ln" d="M880 170L940 230H1080" stroke="var(--red)"/>
+          <circle cx="880" cy="170" r="11" fill="var(--bg)" stroke="var(--ink)" stroke-width="5"/>
+          <text x="790" y="150" text-anchor="middle">one shared state</text>
+          <text x="1080" y="264" text-anchor="end">stop or continue</text>
+        </g>
+        <g class="g skip">
+          <path d="M700 156V48H990" fill="none" stroke="var(--blue)" stroke-width="3" stroke-dasharray="7 6"/>
+          <path d="M800 48V98M895 48V98M990 48V98" fill="none" stroke="var(--blue)" stroke-width="3" stroke-dasharray="7 6"/>
+          <circle cx="800" cy="110" r="7" fill="var(--blue)"/><circle cx="895" cy="110" r="7" fill="var(--blue)"/><circle cx="990" cy="110" r="7" fill="var(--blue)"/>
+          <text x="716" y="36">z re-injected every 5 steps, λ = 0.3</text>
+        </g>
+        <g class="g dense"><text x="1080" y="90" text-anchor="end">codes ŷ<tspan font-size="12" dy="4">t</tspan></text></g>
+        <g class="g retr"><text x="1080" y="140" text-anchor="end">cosine to 942 codes</text></g>
+        <circle cx="60" cy="170" r="11" fill="var(--bg)" stroke="var(--ink)" stroke-width="5"/>
+        <circle cx="260" cy="170" r="11" fill="var(--bg)" stroke="var(--ink)" stroke-width="5"/>
+        <circle cx="410" cy="170" r="11" fill="var(--bg)" stroke="var(--ink)" stroke-width="5"/>
+        <circle cx="540" cy="170" r="11" fill="var(--bg)" stroke="var(--ink)" stroke-width="5"/>
+        <rect x="684" y="154" width="32" height="32" rx="9" fill="var(--ink)"/>
+        <circle cx="1080" cy="110" r="11" fill="var(--bg)" stroke="var(--blue)" stroke-width="5"/>
+        <circle cx="1080" cy="230" r="11" fill="var(--bg)" stroke="var(--red)" stroke-width="5"/>
+        <text x="48" y="140">patient graph</text>
+        <text x="260" y="140" text-anchor="middle">graph attention</text>
+        <text x="410" y="140" text-anchor="middle">encounter pooling</text>
+        <text x="540" y="140" text-anchor="middle">trajectory GRU</text>
+        <text x="686" y="140" text-anchor="end">latent z</text>
+        <text x="48" y="208" class="m">FHIR references</text>
+        <text x="260" y="208" class="m" text-anchor="middle">2 layers, 4 heads</text>
+        <text x="410" y="208" class="m" text-anchor="middle">attention weights</text>
+        <text x="540" y="208" class="m" text-anchor="middle">d = 256</text>
+        <text x="686" y="208" class="m" text-anchor="end">N(μ, σ²)</text>
+      </svg>
+    </div>
+    <div class="vinfo" aria-live="polite">
+      <p id="vdesc"></p>
+      <div class="kv" id="vkv"></div>
+    </div>
+    <div class="eqs">
+      <div><b>Hazard stream</b><code>p_end(t) = σ(f_haz([h_haz(t); t̃]))</code><span class="small mute">Termination as a discrete-time hazard, conditioned on normalised position.</span></div>
+      <div><b>Retrieval head</b><code>s(t,c) = q(t)ᵀ m(c) / τ,  τ = 0.07</code><span class="small mute">Multi-positive InfoNCE over 768-d code embeddings instead of a dense classifier.</span></div>
+      <div><b>Objective</b><code>L = L_haz + L_code + β·KL(q(z|G) ‖ p(z))</code><span class="small mute">Focal loss for codes (α = 0.25, γ = 2), cyclic KL annealing to β = 0.005.</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="band tint" id="results">
+  <div class="wrap">
+    <h2>What the experiments show</h2>
+    <p>All generative experiments use the melanoma cohort, split 80/20 by patient. Values are taken from the paper's tables.</p>
+
+    <div class="res">
+      <div>
+        <h3>Without an explicit hazard, the decoder never learns to stop</h3>
+        <p>With z removed, the decoder still matches the top codes (r = 0.87 for diagnoses) but runs every trajectory to the 50-encounter limit. Separating stopping from content fixes length fidelity: the hazard-based variants land within about one encounter of the real mean.</p>
+        <p class="note">Graph versus sequence encoder with an identical decoder: similar code fidelity, but the graph encoder generates more faithful lengths (Wℓ 0.79 vs 1.23).</p>
+      </div>
+      <div>
+        <div class="ch" id="c-len"></div>
+        <p class="note">Mean generated trajectory length; dashed line: real mean, 13.95 encounters. Right: Wasserstein distance between length distributions, lower is better.</p>
+      </div>
+    </div>
+
+    <div class="res wide">
+      <div>
+        <h3>Frequency is not the whole story: structure explains what reaches the latent space</h3>
+        <p>Frequency correlates with how much a code is encoded in z (r = 0.78). But sequential dependency, recurrence and temporal spread stay significant after controlling for frequency.</p>
+        <p>Comparing well-learned codes (AUC ≥ 0.70) with poorly learned ones (AUC ≤ 0.55), base rate barely differs. The trajectory context the code lives in is what separates them.</p>
+      </div>
+      <div class="tri">
+        <div>
+          <h4>Correlation with I(c; z)</h4>
+          <div class="keys"><span><i style="background:var(--bg);border:2.5px solid var(--mute);border-radius:50%"></i>marginal</span><span><i style="background:var(--blue);border-radius:50%"></i>controlling for frequency</span></div>
+          <div class="ch" id="c-mi"></div>
+        </div>
+        <div>
+          <h4>Well- vs poorly learned codes, Cohen's d</h4>
+          <div class="keys"><span><i style="background:var(--blue)"></i>p &lt; 0.001, d ≥ 0.2</span><span><i style="background:var(--soft)"></i>negligible or not significant</span></div>
+          <div class="ch" id="c-d"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="res">
+      <div>
+        <h3>Skip connections turn the pooling bottleneck into an amplifier</h3>
+        <p>Retention compares how well each code separates patients before and after pooling. In the baseline, 84% of codes lose most of their signal. With skip connections, median retention rises to 2.96 and 74% of codes gain separability. Combined with retrieval it settles in between, while k-NN purity stays at 0.92–0.94 throughout.</p>
+      </div>
+      <div>
+        <div class="keys" id="k-ret"></div>
+        <div class="ch" id="c-ret"></div>
+        <p class="note">Share of codes by retention ratio (after / before pooling). Right: median.</p>
+      </div>
+    </div>
+
+    <div class="res wide">
+      <div>
+        <h3>Retrieval recovers masked codes best, including rare ones</h3>
+        <p>Codes are masked inside an encounter and the model has to fill them in. Retrieval is the only variant that beats both naive baselines on all three tasks, including rare-code recovery where copying a patient's earlier codes is hard to beat. Skip connections help sequences, not this local task.</p>
+      </div>
+      <div class="tri" id="c-imp"></div>
+    </div>
+
+    <div class="res">
+      <div>
+        <h3>Synthetic patients carry enough structure to train real classifiers</h3>
+        <p>Classifiers trained only on synthetic patients and tested on real ones separate metastatic from excision-only patients with AUC 0.71, against 0.78 when trained on real data. For predicting the onset of OPS 3-82, the gap disappears.</p>
+        <p class="note">Train on synthetic (skip variant), test on real. Mean ± SD over 10 seeds.</p>
+      </div>
+      <div>
+        <div class="keys"><span><i style="background:var(--ink);border-radius:50%"></i>train real, test real</span><span><i style="background:var(--blue);border-radius:50%"></i>train synthetic, test real</span></div>
+        <div class="ch" id="c-tstr"></div>
+      </div>
+    </div>
+
+    <div class="res">
+      <div>
+        <h3>The model keeps care pathways and drops one-off events</h3>
+        <p>Recurrence rates of real and generated codes correlate at r = 0.669. Melanoma diagnoses, metastasis codes and regular CT or MRI follow-up reappear at the right rhythm; acute, episodic codes do not. Real trajectories in the case studies hold 62–65 unique codes, generated ones 20–39. Codes recurring in more than about 35–40% of encounters are reproduced far more reliably.</p>
+        <p>Rare is not unlearnable. Lymph node metastasis (C77) is near random in the full cohort but becomes clearly more predictable inside the metastatic subcohort, where it recurs in a stable context.</p>
+      </div>
+      <div>
+        <div class="mat" id="c-mat"></div>
+        <p class="note">Schematic in the spirit of the paper's case studies (Fig. 3), not a real patient.</p>
+        <h4 style="margin:22px 0 6px;font-size:15px">Predicting C77 from encounter states, test AUC with 95% CI</h4>
+        <div class="ch" id="c-c77"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="takeaways">
+  <div class="wrap">
+    <h2>Faithful generation comes from aligning data, architecture and training</h2>
+    <div class="tk">
+      <div><h3>Structure decides learnability</h3><p>Recurrence, sequential dependency and temporal spread predict encoding beyond frequency. Codes with similar base rates can be learned very differently.</p></div>
+      <div><h3>Preprocessing sets the regime</h3><p>Pruning code hierarchies and filtering to a disease cohort cut tail codes from 29.4% hospital-wide to 11.8% and turn sporadic events into regular trajectory markers.</p></div>
+      <div><h3>Stopping is its own problem</h3><p>On real FHIR graphs, length cannot be recovered from recurrent dynamics alone. A separate, position-aware hazard stream fixes it without hurting code prediction.</p></div>
+      <div><h3>Different parts fix different things</h3><p>Retrieval improves local code prediction; skip connections improve how patient information flows through long sequences. They do not simply add up.</p></div>
+      <div><h3>The model learns processes, not people</h3><p>Generated graphs keep diagnosis, surveillance and progression pathways and leave out what is unique to one patient.</p></div>
+      <div><h3>High correlation can hide weak fidelity</h3><p>Top-code correlations mostly reflect population statistics. Length fidelity, retention and imputation show what is patient-specific.</p></div>
+    </div>
+    <details class="lim">
+      <summary>Limitations</summary>
+      <ul>
+        <li>Single-centre melanoma cohort with German ICD-10-GM and OPS codes; encounter edges follow the FHIR schema rather than being learned.</li>
+        <li>Codes without stable temporal or contextual structure remain under-represented in generated graphs.</li>
+        <li>Teacher forcing uses multi-hot presence only, not semantic code content.</li>
+        <li>Downstream utility is tested on two classification tasks and imputation; broader evaluation is future work.</li>
+        <li>Evidence for structure-driven learnability is observational, not causal.</li>
+        <li>The hazard conditions on ordinal position, not on the time between encounters.</li>
+      </ul>
+    </details>
+  </div>
+</section>
+
+<section class="band cite" id="cite">
+  <div class="wrap">
+    <div class="row"><h2>Cite this work</h2><button class="btn" id="copy" type="button">Copy BibTeX</button></div>
+    <pre id="bib">@article{bahn2026learning,
+  title   = {Learning What Matters in {FHIR} Graph Generation for Synthetic Patient Trajectories},
+  author  = {Bahn, Mikel and Eryilmaz, Bahadir and Sch{\"a}fer, Henning and Idrissi-Yaghir, Ahmad and Albahri, Mohamed and Hartmann, Kamyar and Borys, Katarzyna and Hosch, Ren{\'e} and Lodde, Georg and Livingstone, Elisabeth and Friedrich, Christoph M. and Nensa, Felix},
+  journal = {IEEE Access},
+  volume  = {14},
+  pages   = {139397--139417},
+  year    = {2026},
+  doi     = {10.1109/ACCESS.2026.3730637}
+}</pre>
+  </div>
+</section>
+
+<footer class="band">
+  <div class="wrap">
+    <div><b>Contact</b>Mikel Bahn, mikel.bahn@uk-essen.de<br>Institute for Artificial Intelligence in Medicine, University Hospital Essen</div>
+    <div><b>Funding</b>DFG Research Training Group WisPerMed (GRK 2535). Ethics approval: University Hospital Essen, 2024Q354.</div>
+    <div><b>License</b>Paper published under CC BY 4.0. Code at <a href="https://github.com/mibah/fhir-graph-generation">github.com/mibah/fhir-graph-generation</a>.</div>
+  </div>
+</footer>
+<div id="tip" hidden></div>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const pct=(v,a,b)=>((v-a)/(b-a)*100).toFixed(2)+'%';
+const f2=v=>v.toFixed(2);
+
+/* ---------- hero: generating a trajectory ---------- */
+const hs=$('hero-svg');
+let seed=7,pat=null,step=0,timer=null,running=false,W=0,H=0,Tmax=10,dxs=70,y0=150;
+const rng=s=>{s=s%2147483647;if(s<=0)s+=2147483646;return()=>(s=s*16807%2147483647)/2147483647};
+function geo(){W=hs.clientWidth;H=hs.clientHeight;Tmax=Math.max(4,Math.min(14,Math.floor((W-60)/60)));dxs=(W-70)/(Tmax+0.7);y0=Math.round(H*0.4)}
+const X=t=>34+t*dxs;
+function makePatient(sd){
+  const r=rng(sd*7919+13);for(let i=0;i<4;i++)r();
+  const T=Math.max(4,Math.round(Tmax*(0.55+0.45*r())));
+  const meta=r()<0.55?Math.max(2,Math.floor(T*(0.3+0.35*r()))):99;
+  const enc=[];
+  for(let t=0;t<T;t++){
+    const dx=[],px=[];
+    if(t===0||r()<0.6)dx.push('C43');
+    if(t>=meta&&r()<0.8)dx.push(t>meta+2&&r()<0.45?'C79':'C77');
+    if(t===1)px.push(r()<0.5?'5-89':'5-90');
+    if(t===meta)px.push('5-40');
+    if(px.length<2&&(t%3===2||r()<0.12))px.push('3-20');
+    if(px.length<2&&t>meta&&r()<0.4)px.push('8-54');
+    if(px.length<2&&r()<0.18)px.push('3-22');
+    if(!dx.length&&!px.length)dx.push(t>=meta?'C77':'C43');
+    const u=(t+1)/T;
+    enc.push({dx:dx.slice(0,2),px:px.slice(0,2),p:t===T-1?0.84+0.1*r():0.03+0.72/(1+Math.exp(-(u*9-7.2)))});
+  }
+  return{T,enc};
+}
+function spokes(x,codes,up,cls){
+  const n=codes.length;let s='';
+  codes.forEach((c,i)=>{
+    const ang=n===1?0:(i===0?-17:17),len=n===1?64:(i===0?54:86);
+    const a=ang*Math.PI/180,ex=x+Math.sin(a)*len,ey=up?y0-Math.cos(a)*len:y0+Math.cos(a)*len;
+    s+=`<line x1="${x}" y1="${y0}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" stroke="var(--soft)" stroke-width="2.5"/>`;
+    s+=up?`<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="6.5" fill="var(--blue)"/>`:`<circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="5.5" fill="var(--bg)" stroke="var(--amber)" stroke-width="3"/>`;
+    s+=`<text x="${ex.toFixed(1)}" y="${(up?ey-12:ey+22).toFixed(1)}" text-anchor="middle">${c}</text>`;
+  });
+  return `<g class="${cls}">${s}</g>`;
+}
+function draw(k){
+  if(!pat)return;
+  const T=pat.T,base=H-12,hmax=46;let s='';
+  s+=`<text class="lbl" x="0" y="${H-70}">hazard stream, p(end)</text>`;
+  s+=`<line x1="0" y1="${base+0.5}" x2="${W}" y2="${base+0.5}" stroke="var(--rule)"/>`;
+  const shown=Math.min(k,T),ended=k>T;
+  if(shown>0){
+    const xe=ended?X(T-1)+dxs*0.62:X(shown-1),xp=ended?X(T-1):(shown>1?X(shown-2):X(0));
+    if(xp>X(0))s+=`<line class="bb" x1="${X(0)}" y1="${y0}" x2="${xp}" y2="${y0}"/>`;
+    const L=Math.max(1,xe-xp);
+    if(xe>xp)s+=`<line class="bb ${RM?'':'grow'}" style="--l:${L.toFixed(1)}" x1="${xp}" y1="${y0}" x2="${xe}" y2="${y0}"/>`;
+  }
+  for(let t=0;t<shown;t++){
+    const e=pat.enc[t],x=X(t),nw=(!RM&&!ended&&t===shown-1)?'nw':'';
+    s+=spokes(x,e.dx,true,nw)+spokes(x,e.px,false,nw);
+    const h=Math.max(2,e.p*hmax);
+    s+=`<rect class="${nw}" x="${x-5}" y="${(base-h).toFixed(1)}" width="10" height="${h.toFixed(1)}" rx="2" fill="var(--red)"/>`;
+    if(t===shown-1){const right=x>W-110;s+=`<text class="${nw}" x="${right?x-10:x+10}" y="${(base-h+10).toFixed(1)}" text-anchor="${right?'end':'start'}">${f2(e.p)}</text>`}
+  }
+  for(let t=0;t<shown;t++){const nw=(!RM&&!ended&&t===shown-1)?'nw':'';s+=`<circle class="${nw}" cx="${X(t)}" cy="${y0}" r="8.5" fill="var(--bg)" stroke="var(--ink)" stroke-width="4"/>`}
+  if(ended){const xe=X(T-1)+dxs*0.62;s+=`<g class="${RM?'':'nw'}"><rect x="${xe-11}" y="${y0-11}" width="22" height="22" rx="5" fill="var(--red)"/><text x="${xe}" y="${y0+36}" text-anchor="middle">END</text></g>`}
+  hs.innerHTML=s;
+}
+function stop(){clearTimeout(timer);timer=null;running=false}
+function tick(){step++;draw(step);timer=setTimeout(step>pat.T?next:tick,step>pat.T?2800:640)}
+function start(){if(RM||running)return;running=true;timer=step>pat.T?setTimeout(next,1600):setTimeout(tick,350)}
+function next(){
+  hs.classList.add('fade');
+  timer=setTimeout(()=>{hs.classList.remove('fade');seed++;pat=makePatient(seed);step=0;draw(0);timer=setTimeout(tick,300)},460);
+}
+function boot(){geo();pat=makePatient(seed);if(RM||hs.getBoundingClientRect().top>innerHeight-120){step=pat.T+1;draw(step)}else{step=0;draw(0)}}
+boot();
+let lastT=Tmax;
+const hro=new ResizeObserver(()=>{geo();if(Tmax!==lastT){lastT=Tmax;pat=makePatient(seed);step=RM?pat.T+1:Math.min(step,pat.T+1)}draw(step)});
+hro.observe(hs);
+const hio=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting)start();else stop()})});
+hio.observe(hs);
+$('resample').addEventListener('click',()=>{stop();seed++;pat=makePatient(seed);if(RM){step=pat.T+1;draw(step)}else{step=0;draw(0);start()}});
+
+/* ---------- bottleneck drawings ---------- */
+let sd='';
+for(let i=0;i<26;i++){const h=Math.max(3,84/Math.pow(i+1,1.05));sd+=`<rect x="${6+i*8}" y="${90-h}" width="6" height="${h}" rx="1.5" fill="${i<5?'var(--blue)':'var(--soft)'}"/>`}
+$('d-data').innerHTML=sd+'<line x1="0" y1="90.5" x2="220" y2="90.5" stroke="var(--mute)"/>';
+let sa='';const r2=rng(3);
+for(let i=0;i<14;i++){const x=12+(i%2)*16+r2()*8,y=10+i*5.6;sa+=`<line x1="${x}" y1="${y}" x2="186" y2="48" stroke="var(--soft)" stroke-width="1.5"/><circle cx="${x}" cy="${y}" r="4" fill="${i%3===0?'var(--amber)':'var(--blue)'}"/>`}
+$('d-arch').innerHTML=sa+'<path d="M70 14L170 40V56L70 82Z" fill="var(--panel)" stroke="var(--mute)" stroke-width="1.5"/><rect x="176" y="34" width="28" height="28" rx="8" fill="var(--ink)"/>';
+let st='<rect x="6" y="34" width="28" height="28" rx="8" fill="var(--ink)"/><line x1="40" y1="48" x2="214" y2="48" stroke="var(--ink)" stroke-width="5" stroke-linecap="round"/>';
+for(let i=0;i<8;i++){const x=56+i*22;st+=`<path d="M20 34Q${(20+x)/2} ${4+i*1.5} ${x} 40" fill="none" stroke="var(--blue)" stroke-width="2.5" opacity="${(1-i*0.12).toFixed(2)}"/><circle cx="${x}" cy="48" r="6" fill="var(--bg)" stroke="var(--ink)" stroke-width="3"/>`}
+$('d-train').innerHTML=st;
+
+/* ---------- method variants ---------- */
+const V={
+  baseline:['One recurrent state does everything: it predicts the codes and, through a small binary head, whether to stop. Termination does not know where in the trajectory it is.',[['2.46','Wℓ, trajectory length'],['0.391','Recall@10, rare codes'],['0.28','median retention']]],
+  dual:['Two recurrent states, both initialised from z. A 128-d hazard stream predicts termination from its state and the normalised position; a 256-d structure stream predicts the codes. The two objectives no longer interfere.',[['0.79','Wℓ, trajectory length'],['0.406','Recall@10, rare codes'],['0.574','Recall@10, random']]],
+  skip:['Dual stream plus explicit latent access: z is re-added to the structure state every 5 steps and concatenated into the prediction head, so patient information cannot fade over long trajectories.',[['0.32','Wℓ, best of all variants'],['2.96','median retention'],['73.7%','codes amplified by pooling']]],
+  retrieval:['Dual stream with a retrieval head: the structure state becomes a normalised query matched by cosine similarity against learned embeddings for all 942 codes, trained with multi-positive InfoNCE.',[['0.452','Recall@10, rare codes'],['0.729','Recall@10, frequent'],['0.18','median retention']]],
+  skipretr:['Both at once. Retrieval regularises the latent space while skips keep it open, giving balanced retention. For imputation they clash: the un-normalised z disturbs the angular geometry retrieval relies on.',[['0.83','median retention'],['0.408','Recall@10, rare codes'],['1.32','Wℓ, trajectory length']]]
+};
+const arch=$('arch'),btns=[...document.querySelectorAll('.seg button')];
+function setV(v){arch.dataset.v=v;btns.forEach(b=>b.setAttribute('aria-pressed',b.dataset.v===v));$('vdesc').textContent=V[v][0];$('vkv').innerHTML=V[v][1].map(([a,b])=>`<div><b>${a}</b><span>${b}</span></div>`).join('')}
+btns.forEach(b=>b.addEventListener('click',()=>setV(b.dataset.v)));
+setV('dual');
+
+/* ---------- charts ---------- */
+const axis=(ticks,a,b,fmt=String)=>`<span></span><div class="ax">${ticks.map(t=>`<span style="left:${pct(t,a,b)}">${fmt(t)}</span>`).join('')}</div><span></span>`;
+
+const LEN=[['Skip',13.85,0.32],['Dual stream',14.41,0.79],['Retrieval',13.06,1.11],['Sequence encoder',15.19,1.23],['Skip + retrieval',15.27,1.32],['Baseline',16.41,2.46],['No latent z',50.0,36.05]];
+$('c-len').innerHTML=`<span class="h">Model</span><span class="h">Mean length, encounters</span><span class="h">Wℓ</span>`+LEN.map(([n,t,w])=>`<span class="l">${n}</span><div class="trk"><div class="ref" style="left:${pct(13.95,0,52)}"></div><span class="dot ${n==='No latent z'?'k':'a'}" style="left:${pct(t,0,52)}" tabindex="0" data-tip="${n}: mean ${t.toFixed(2)} vs real 13.95, Wℓ ${w}"></span></div><span class="v">${w.toFixed(2)}</span>`).join('')+axis([0,10,20,30,40,50],0,52);
+
+const MI=[['Predecessor AUC',0.62,0.31],['Mean recurrence',0.49,0.22],['Recurrence rate',0.48,0.19],['Position entropy',0.35,0.12],['Encounter size var.',-0.28,-0.15],['log frequency',0.78,null]];
+const mA=-0.4,mB=0.85;
+$('c-mi').innerHTML=MI.map(([n,m,p])=>{const lo=p===null?m:Math.min(m,p),hi=p===null?m:Math.max(m,p);return `<span class="l">${n}</span><div class="trk"><div class="zero" style="left:${pct(0,mA,mB)}"></div>${p===null?'':`<div class="conn" style="left:${pct(lo,mA,mB)};width:calc(${pct(hi,mA,mB)} - ${pct(lo,mA,mB)})"></div>`}<span class="dot o" style="left:${pct(m,mA,mB)}" tabindex="0" data-tip="${n}: marginal r = ${f2(m)}"></span>${p===null?'':`<span class="dot a" style="left:${pct(p,mA,mB)}" tabindex="0" data-tip="${n}: partial r = ${f2(p)}"></span>`}</div><span class="v">${p===null?'–':f2(p)}</span>`}).join('')+axis([-0.4,0,0.4,0.8],mA,mB,v=>v.toFixed(1));
+
+const DD=[['Median trajectory length',1.10,1],['Mean trajectory length',0.95,1],['Position entropy',0.32,1],['Mean recurrence',0.15,0],['Base rate',0.14,0],['Recurrence rate',0.05,0],['Mean first appearance',0.04,0],['Encounter size var.',0.00,0],['Mean encounter size',-0.06,0]];
+const dA=-0.2,dB=1.2;
+$('c-d').innerHTML=DD.map(([n,d,s])=>{const z=pct(0,dA,dB),w=(Math.abs(d)/(dB-dA)*100).toFixed(2)+'%';return `<span class="l">${n}</span><div class="trk"><div class="zero" style="left:${z}"></div><div class="bar ${s?'a':''} ${d<0?'neg':''}" style="${d<0?`left:calc(${z} - ${w})`:`left:${z}`};width:${w}" tabindex="0" data-tip="${n}: d = ${d>=0?'+':''}${f2(d)}"></div></div><span class="v">${d>=0?'+':''}${f2(d)}</span>`}).join('')+axis([0,0.5,1],dA,dB,v=>v.toFixed(1));
+
+const RK=[['under 0.5','var(--s1)'],['0.5–0.8','var(--s2)'],['0.8–1.0','var(--s3)'],['over 1.0','var(--s4)']];
+$('k-ret').innerHTML=RK.map(([n,c])=>`<span><i style="background:${c}"></i>${n}</span>`).join('');
+const RET=[['Baseline',[84.2,10.5,5.3,0],0.28],['Retrieval',[63.2,26.3,5.3,5.3],0.18],['Skip + retrieval',[26.3,21.1,5.3,47.4],0.83],['Skip',[0,15.8,10.5,73.7],2.96]];
+$('c-ret').innerHTML=`<span class="h">Model</span><span class="h">Share of codes</span><span class="h">Median</span>`+RET.map(([n,a,m])=>`<span class="l">${n}</span><div class="trk" style="display:flex;align-items:center"><div class="stk" style="width:100%">${a.map((v,i)=>v>0?`<i style="width:${v}%;background:${RK[i][1]}" tabindex="0" data-tip="${n}: ${v}% of codes with retention ${RK[i][0]}"></i>`:'').join('')}</div></div><span class="v">${f2(m)}</span>`).join('');
+
+const IMP={tasks:['Random 20% masked','Frequent codes masked','Rare codes masked'],rows:[['Frequency',[0.522,0.623,0.365],'o'],['Persistence',[0.452,0.634,0.396],'o'],['Baseline',[0.569,0.656,0.391],''],['Skip',[0.563,0.628,0.390],''],['Dual stream',[0.574,0.666,0.406],''],['Skip + retrieval',[0.582,0.671,0.408],''],['Retrieval',[0.616,0.729,0.452],'a']]};
+const iA=0.35,iB=0.76;
+$('c-imp').innerHTML=IMP.tasks.map((t,j)=>`<div><h4>${t}</h4><div class="ch">${IMP.rows.map(([n,v,c])=>`<span class="l" ${c==='o'?'style="font-style:italic"':''}>${n}</span><div class="trk"><span class="dot ${c}" style="left:${pct(v[j],iA,iB)}" tabindex="0" data-tip="${n}, ${t.toLowerCase()}: Recall@10 = ${v[j].toFixed(3)}"></span></div><span class="v">${v[j].toFixed(3)}</span>`).join('')}${axis([0.4,0.5,0.6,0.7],iA,iB,v=>v.toFixed(1))}</div></div>`).join('')+`<p class="note" style="grid-column:1/-1;margin:0">Recall@10 on 591 test patients. Italic rows are naive baselines: most frequent codes, and the patient's own earlier codes.</p>`;
+
+const TS=[['Metastasis vs excision',0.78,0.71,'acc 0.71 vs 0.66'],['OPS 3-82 onset',0.82,0.82,'acc 0.77 vs 0.76']];
+const tA=0.5,tB=0.9;
+$('c-tstr').innerHTML=`<span class="h">Task</span><span class="h">AUC on real test patients</span><span class="h">Gap</span>`+TS.map(([n,r,s,a])=>`<span class="l">${n}</span><div class="trk" style="height:44px"><div class="conn" style="left:${pct(Math.min(r,s),tA,tB)};width:calc(${pct(Math.max(r,s),tA,tB)} - ${pct(Math.min(r,s),tA,tB)})"></div><span class="dot k" style="left:${pct(r,tA,tB)}" tabindex="0" data-tip="${n}, trained on real: AUC ${f2(r)}, ${a.split(' vs ')[0]}"></span><span class="dot a" style="left:${pct(s,tA,tB)};${r===s?'top:calc(50% + 9px)':''}" tabindex="0" data-tip="${n}, trained on synthetic: AUC ${f2(s)}, acc ${a.split(' vs ')[1]}"></span></div><span class="v">${r===s?'±0.00':'−'+f2(r-s)}</span>`).join('')+axis([0.5,0.6,0.7,0.8,0.9],tA,tB,v=>v.toFixed(1));
+
+const MX=[['C43','d',[1,1,0,1,1,0,1,1,0,1,1,1]],['C77','d',[0,0,0,0,1,1,0,1,1,0,1,1]],['3-20 CT','p',[1,0,1,0,1,0,1,0,1,0,1,0]],['3-22 MRI','p',[0,1,0,0,0,1,0,0,0,1,0,0]],['5-90','p',[0,1,0,0,0,0,0,0,0,0,0,0]],['J18','x',[0,0,0,1,0,0,0,0,0,0,0,0]],['S52','x',[0,0,0,0,0,0,0,0,1,0,0,0]],['N39','x',[0,0,0,0,0,0,1,0,0,0,0,0]]];
+const mat=(gen)=>`<div><h4>${gen?'Generated':'Real'}</h4><div class="mx">${MX.map(([c,k,a])=>{const drop=gen&&k==='x';return `<span class="rl ${drop?'gone':''}">${c}</span>`+a.map(v=>`<i class="${v&&!drop?k:''}"></i>`).join('')}).join('')}</div></div>`;
+$('c-mat').innerHTML=mat(false)+mat(true);
+
+const C77=[['Full melanoma cohort',0.5857,0.5583,0.6119],['Metastatic subcohort',0.6552,0.6248,0.6828]];
+const cA=0.5,cB=0.72;
+$('c-c77').innerHTML=C77.map(([n,v,l,h],i)=>`<span class="l">${n}</span><div class="trk"><div class="ref" style="left:${pct(0.5,cA,cB)};border-left-style:dotted;opacity:.6"></div><div class="ci" style="left:${pct(l,cA,cB)};width:calc(${pct(h,cA,cB)} - ${pct(l,cA,cB)})"></div><span class="dot ${i?'a':'k'}" style="left:${pct(v,cA,cB)}" tabindex="0" data-tip="${n}: test AUC ${v.toFixed(3)} [${l.toFixed(3)}, ${h.toFixed(3)}]"></span></div><span class="v">${v.toFixed(3)}</span>`).join('')+axis([0.5,0.55,0.6,0.65,0.7],cA,cB,v=>v.toFixed(2));
+
+/* ---------- tooltip + copy ---------- */
+const tip=$('tip');
+function showTip(el){if(!el){tip.hidden=true;return}tip.textContent=el.dataset.tip;tip.hidden=false;const r=el.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight;tip.style.left=Math.max(8,Math.min(innerWidth-w-8,r.left+r.width/2-w/2))+'px';tip.style.top=(r.top-h-8<4?r.bottom+8:r.top-h-8)+'px'}
+document.addEventListener('pointerover',e=>showTip(e.target.closest('[data-tip]')));
+document.addEventListener('focusin',e=>showTip(e.target.closest('[data-tip]')));
+document.addEventListener('focusout',()=>{tip.hidden=true});
+addEventListener('scroll',()=>{tip.hidden=true},{passive:true});
+$('copy').addEventListener('click',()=>{
+  const b=$('copy'),t=$('bib').textContent;
+  const done=ok=>{b.textContent=ok?'Copied':'Select and copy manually';setTimeout(()=>{b.textContent='Copy BibTeX'},1800)};
+  try{navigator.clipboard.writeText(t).then(()=>done(true),()=>{selectBib();done(false)})}catch(e){selectBib();done(false)}
+});
+function selectBib(){const r=document.createRange();r.selectNodeContents($('bib'));const s=getSelection();s.removeAllRanges();s.addRange(r)}
+}
+</script>
+</body>
+</html>
