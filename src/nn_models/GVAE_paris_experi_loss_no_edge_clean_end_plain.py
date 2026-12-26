@@ -1,0 +1,1469 @@
+import torch
+from torch_geometric.nn import GCNConv, VGAE, BatchNorm, global_add_pool, global_mean_pool
+import networkx as nx
+from torch import nn
+import numpy as np
+from src.utils.graph_utils import Supervised_utils
+from torch_geometric.nn import GATConv
+import torch.nn.functional as F
+
+
+class EncounterAttentionPooling(nn.Module):
+    def __init__(self, latent_dim):
+        super().__init__()
+        self.gate = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim // 2),
+            nn.Tanh(),
+            nn.Linear(latent_dim // 2, 1)
+        )
+        self.transform = nn.Linear(latent_dim, latent_dim)
+
+    def forward(self, node_embeddings):
+        gates = self.gate(node_embeddings)
+        alpha = torch.softmax(gates, dim=0)
+
+        transformed = self.transform(node_embeddings)
+        pooled = (alpha * transformed).sum(dim=0)
+
+        return pooled
+
+
+class FocalLoss(nn.Module):
+
+    def __init__(self, alpha=0.25, gamma=2.0):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+
+    def forward(self, logits, targets):
+        bce_loss = F.binary_cross_entropy_with_logits(logits, targets, reduction='none')
+
+        probs = torch.sigmoid(logits)
+
+        p_t = probs * targets + (1 - probs) * (1 - targets)
+
+        focal_weight = (1 - p_t) ** self.gamma
+
+        alpha_weight = self.alpha * targets + (1 - self.alpha) * (1 - targets)
+
+        focal_loss = alpha_weight * focal_weight * bce_loss
+
+        return focal_loss.mean()
+
+
+class EdgeScorer(torch.nn.Module):
+
+    def __init__(self, latent_dim, hidden_dim=256, in_channels=64):
+        super().__init__()
+        self.latent_dim = latent_dim
+
+        input_dim = latent_dim + 2 * (latent_dim + in_channels)
+
+        self.mlp = torch.nn.Sequential(
+            torch.nn.Linear(input_dim, hidden_dim),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(0.1),
+            torch.nn.Linear(hidden_dim, hidden_dim // 2),
+            torch.nn.ReLU(),
+            torch.nn.Linear(hidden_dim // 2, 1)
+        )
+
+    def forward(self, z_encounter, z_nodes, edges, sigmoid=False):
+        num_edges = edges.shape[1]
+
+        z_i = z_nodes[edges[0]]
+        z_j = z_nodes[edges[1]]
+
+        z_enc_expand = z_encounter.unsqueeze(0).expand(num_edges, -1)
+
+        features = torch.cat([z_enc_expand, z_i, z_j], dim=-1)
+
+        scores = self.mlp(features).squeeze(-1)
+
+        if sigmoid:
+            scores = torch.sigmoid(scores)
+
+        return scores
+
+
+class AdjacencyDecoder(torch.nn.Module):
+    def __init__(self, latent_dim, largest_encounter_size):
+        super().__init__()
+        self.latent_dim = latent_dim
+        self.largest_encounter_size = largest_encounter_size
+
+        self.mlp = torch.nn.Sequential(
+            torch.nn.Linear(latent_dim, latent_dim * 2),
+            torch.nn.ReLU(),
+            torch.nn.Linear(latent_dim * 2, largest_encounter_size ** 2)
+        )
+
+    def forward(self, z_graph, sigmoid=True):
+        B = z_graph.size(0)
+        adj_flat = self.mlp(z_graph)
+        adj = adj_flat.view(B, self.largest_encounter_size, self.largest_encounter_size)
+        if sigmoid:
+            adj = torch.sigmoid(adj)
+        return adj
+
+
+class MLPDecoder(nn.Module):
+    def __init__(self, latent_dim, hidden_dim=128):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * latent_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1)
+        )
+
+    def forward(self, z, edge_index, sigmoid=True):
+        z_i = z[edge_index[0]]
+        z_j = z[edge_index[1]]
+
+        edge_feat = torch.cat([z_i, z_j], dim=1)
+
+        score = self.mlp(edge_feat).squeeze(-1)
+
+        return torch.sigmoid(score) if sigmoid else score
+
+    def forward_all(self, z, sigmoid=True):
+        num_nodes = z.size(0)
+        z_i = z.unsqueeze(1).repeat(1, num_nodes, 1)
+        z_j = z.unsqueeze(0).repeat(num_nodes, 1, 1)
+        edge_feat = torch.cat([z_i, z_j], dim=-1)
+        score = self.mlp(edge_feat).squeeze(-1)
+        return torch.sigmoid(score) if sigmoid else score
+
+
+class VariationalGCNEncoder(torch.nn.Module):
+    def __init__(self, in_channels, out_channels, context_dim, hidden_dim=256, heads=4, num_labels=None):
+        super().__init__()
+        self.latent_dim = out_channels
+
+        if num_labels is not None:
+            self.successor_type_embedding = nn.Embedding(
+                num_embeddings=num_labels,
+                embedding_dim=in_channels
+            )
+        else:
+            self.successor_type_embedding = None
+
+        self.NODE_TYPE_ENCOUNTER = 0
+        self.NODE_TYPE_END = 1
+        self.conv1 = GCNConv(in_channels, out_channels)
+        self.bn1 = BatchNorm(out_channels)
+        self.conv2 = GCNConv(out_channels, out_channels)
+        self.bn2 = BatchNorm(out_channels)
+        self.conv_mu = GCNConv(out_channels, out_channels)
+        self.conv_logstd = GCNConv(out_channels, out_channels)
+        self.context_proj = torch.nn.Linear(context_dim, in_channels)
+        self.global_bn = nn.BatchNorm1d(out_channels)
+
+        self.readout_mu_encoder = torch.nn.Sequential(
+            torch.nn.Linear(out_channels, 2 * out_channels),
+            torch.nn.ReLU(),
+            torch.nn.Linear(2 * out_channels, out_channels)
+        )
+
+        self.readout_logstd_encoder = torch.nn.Sequential(
+            torch.nn.Linear(out_channels, 2 * out_channels),
+            torch.nn.ReLU(),
+            torch.nn.Linear(2 * out_channels, out_channels)
+        )
+
+        self.encounter_gru_encoder = nn.GRU(
+            input_size=out_channels,
+            hidden_size=out_channels,
+            batch_first=True
+        )
+
+        self.encounter_embedding = nn.Embedding(
+            num_embeddings=200,
+            embedding_dim=out_channels
+        )
+
+        self.encounter_att_pool = EncounterAttentionPooling(out_channels)
+
+    def encounter_pooling(self, meta_id, x, dataset):
+        patient_embeds = []
+
+        for graph_id in meta_id:
+            encounter_to_nodes_idx = dataset.meta[graph_id.item()]["encounter_to_nodes_idx"]
+            encounter_time_dict = dataset.meta[graph_id.item()]["encounter_time_dict"]
+            encounter_order = [k for k, v in sorted(encounter_time_dict.items(), key=lambda x: x[1])]
+
+            encounter_embeds = []
+            enc_idx_over_time = 0
+
+            for enc_key in encounter_order:
+                node_idx_tuples = encounter_to_nodes_idx.get(enc_key, [])
+                pooled_nodes = []
+
+                for node_idx, enc_idx in node_idx_tuples:
+                    node_emb = x[node_idx]
+                    pooled_nodes.append(node_emb)
+
+                if pooled_nodes:
+                    node_stack = torch.stack(pooled_nodes, dim=0)
+                    mv = node_stack.mean(dim=0)
+                    encounter_embeds.append(mv)
+                    enc_idx_over_time += 1
+
+            data = dataset[graph_id.item()]
+            y = data.y
+            end_mask = (y == self.NODE_TYPE_END)
+
+            if end_mask.any():
+                end_idx = torch.nonzero(end_mask)[0].item()
+                h_end = x[end_idx]
+
+                mv_input = h_end.unsqueeze(0).unsqueeze(0)
+
+                enc_idx_wrapped = enc_idx_over_time % self.encounter_embedding.num_embeddings
+                xv = self.encounter_embedding(torch.tensor([enc_idx_wrapped], device=x.device))
+                h0 = xv.unsqueeze(0)
+
+                _, hv = self.encounter_gru_encoder(mv_input, h0)
+                encounter_embeds.append(hv.squeeze(0).squeeze(0))
+
+            encounter_seq = torch.stack(encounter_embeds).unsqueeze(0)
+            _, h_last = self.encounter_gru_encoder(encounter_seq)
+            graph_embed = h_last.squeeze(0).squeeze(0)
+            patient_embeds.append(graph_embed)
+
+        return torch.stack(patient_embeds, dim=0)
+
+    def forward(self, x, edge_index, data, batch, context, dataset=None):
+
+        if self.successor_type_embedding is not None and hasattr(data, 'y_hat'):
+            indices = data.y_hat.squeeze(-1)
+            indices = indices.clamp(min=0, max=self.successor_type_embedding.num_embeddings - 1)
+            x = self.successor_type_embedding(indices)
+
+        x = self.conv1(x, edge_index).relu()
+        x = self.bn1(x)
+        x = self.conv2(x, edge_index).relu()
+        x = self.bn2(x)
+
+        mu = self.conv_mu(x, edge_index)
+        logstd = self.conv_logstd(x, edge_index)
+
+        x_pooled = global_mean_pool(x, batch)
+
+        if dataset != None:
+            x_pooled = self.encounter_pooling(data.meta_id, x, dataset)
+
+        x_pooled = self.global_bn(x_pooled)
+
+        mu_pooled = self.readout_mu_encoder(x_pooled)
+        logstd_pooled = self.readout_logstd_encoder(x_pooled)
+
+        logstd_pooled = torch.clamp(logstd_pooled, min=-5, max=2)
+        print(f"4. mu range: [{mu_pooled.min():.2f}, {mu_pooled.max():.2f}]")
+        print(f"5. logstd range: [{logstd_pooled.min():.2f}, {logstd_pooled.max():.2f}]")
+
+
+        return mu_pooled, logstd_pooled, mu, logstd
+
+
+class ConditionalVGAE(VGAE):
+    def __init__(self, encoder, in_channels, latent_dim, classes, largest_encounter_size=None):
+
+        decoder = MLPDecoder(latent_dim, hidden_dim=128)
+        super().__init__(encoder, decoder=decoder)
+
+        self.no_edge = True
+        if hasattr(self.encoder, 'successor_type_embedding') and \
+                self.encoder.successor_type_embedding is not None:
+            self.successor_type_embedding = self.encoder.successor_type_embedding
+        else:
+            self.successor_type_embedding = nn.Embedding(
+                num_embeddings=classes,
+                embedding_dim=latent_dim // 4
+            )
+
+        self.focal_loss = FocalLoss(alpha=0.25, gamma=1.0)
+
+        self.node_type_embedding = nn.Embedding(
+            num_embeddings=2,
+            embedding_dim=latent_dim
+        )
+
+        self.feature_decoder = torch.nn.Sequential(
+            torch.nn.Linear(latent_dim, latent_dim * 2),
+            torch.nn.ReLU(),
+            torch.nn.Linear(latent_dim * 2, classes)
+        )
+
+        self.init_structure_mlp = torch.nn.Sequential(
+            nn.Linear(latent_dim, latent_dim * 2),
+            nn.ReLU(),
+            nn.Linear(latent_dim * 2, latent_dim),
+            nn.LayerNorm(latent_dim)
+        )
+
+        for layer in self.init_structure_mlp:
+            if isinstance(layer, torch.nn.Linear):
+                torch.nn.init.xavier_uniform_(layer.weight, gain=1.0)
+                torch.nn.init.constant_(layer.bias, 0)
+
+        self.label_mlp = torch.nn.Sequential(
+            nn.Linear(latent_dim, latent_dim * 2),
+            nn.ReLU(),
+            nn.Linear(latent_dim * 2, classes)
+        )
+
+        self.z_mlp = torch.nn.Sequential(
+            torch.nn.Linear(latent_dim, latent_dim * 2),
+            torch.nn.ReLU(),
+            torch.nn.Linear(latent_dim * 2, latent_dim)
+        )
+
+        self.node_embedding_generator = torch.nn.Sequential(
+            nn.Linear(latent_dim, latent_dim * 2),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(latent_dim * 2, latent_dim)
+        )
+
+        self.node_type_mlp = torch.nn.Sequential(
+            nn.Linear(latent_dim, latent_dim // 2),
+            nn.LayerNorm(latent_dim // 2),
+            nn.ReLU(),
+            nn.Linear(latent_dim // 2, 2)
+        )
+
+        self.edge_scorer = EdgeScorer(latent_dim, hidden_dim=512, in_channels=in_channels)
+
+        self.hazard_branch = nn.Sequential(
+            nn.Linear(latent_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 64)
+        )
+
+        self.struct_branch = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim * 2),
+            nn.LayerNorm(latent_dim * 2),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(latent_dim * 2, latent_dim)
+        )
+
+        for layer in self.node_type_mlp:
+            if isinstance(layer, torch.nn.Linear):
+                torch.nn.init.xavier_uniform_(layer.weight, gain=0.5)
+                torch.nn.init.constant_(layer.bias, 0)
+
+        self.adj_decoder = AdjacencyDecoder(latent_dim, largest_encounter_size)
+
+        self.hazard_gru = nn.GRU(latent_dim, latent_dim // 2, batch_first=True)
+        self.hazard_gru_norm = nn.LayerNorm(latent_dim // 2)
+
+        self.structure_gru = nn.GRU(latent_dim, latent_dim, batch_first=True)
+        self.structure_gru_norm = nn.LayerNorm(latent_dim)
+
+        for name, param in self.structure_gru.named_parameters():
+            if 'weight_ih' in name:
+                nn.init.xavier_uniform_(param, gain=0.5)
+            elif 'weight_hh' in name:
+                nn.init.orthogonal_(param, gain=0.5)
+            elif 'bias' in name:
+                nn.init.constant_(param, 0)
+
+        self.dropout = nn.Dropout(0.1)
+
+        self.decoder_step_token = nn.Parameter(torch.randn(latent_dim) * 0.01)
+
+        self.label_embedding = nn.Sequential(
+            nn.Linear(classes, latent_dim // 2),
+            nn.LayerNorm(latent_dim // 2),
+            nn.ReLU(),
+            nn.Linear(latent_dim // 2, latent_dim)
+        )
+
+        for layer in self.label_embedding:
+            if isinstance(layer, nn.Linear):
+                nn.init.xavier_uniform_(layer.weight, gain=0.3)
+                nn.init.constant_(layer.bias, 0)
+
+        self.gradient_influence_history = {
+            "step": [],
+            "epoch": [],
+            "hazard_grad": [],
+            "successor_grad": [],
+            "adjacency_grad": [],
+            "kl_grad": [],
+            "hazard_loss": [],
+            "successor_loss": [],
+            "adjacency_loss": [],
+            "kl_loss": [],
+            "mu_norm": [],
+            "logstd_mean": [],
+            "logstd_std": [],
+            "beta": []
+        }
+        self.gradient_tracking_enabled = True
+        self.current_epoch = 0
+        self.current_step = 0
+
+    def get_training_labels(self, batch, label_map, data, z_pool):
+        batch_size = batch.max().item() + 1
+        if label_map is None:
+            raise ValueError("label_map must be provided to compute multi-label loss")
+
+        output_dim = len(label_map)
+        batch_labels = torch.zeros(batch_size, output_dim, dtype=torch.float, device=z_pool.device)
+
+        for graph_id in range(batch_size):
+            node_indices = (batch == graph_id).nonzero(as_tuple=True)[0]
+
+            node_label_indices = data.y_hat_latest[node_indices]
+
+            for idx in node_label_indices:
+                if idx >= 0:
+                    batch_labels[graph_id, idx] = 1.0
+
+        return batch_size, batch_labels
+
+    def get_embeddings(self, mu_q_pool, logstd_q_pool, mu_q_local, logstd_q_local):
+        logvar_q_pool = 2 * logstd_q_pool
+        z_pool = self.reparametrize(mu_q_pool, logstd_q_pool)
+
+        logstd_q_local = torch.clamp(logstd_q_local, -10, 10)
+        logvar_q_local = 2 * logstd_q_local
+        z = self.reparametrize(mu_q_local, logstd_q_local)
+
+        res = {
+            "z_pool": z_pool,
+            "z_local": z,
+            "logvar_q_local": logvar_q_local,
+            "logvar_q_pool": logvar_q_pool
+        }
+
+        return res
+
+    def decode(self, z_pool, z_local, pairs=None, edge_index=None, return_graph_logits=True, sigmoid=True):
+
+        if pairs is not None:
+            edge_probs = self.decoder(z_local, pairs, sigmoid=sigmoid)
+        node_logits = None
+        if return_graph_logits:
+            node_logits = self.feature_decoder(z_pool)
+            edge_probs = []
+
+        return edge_probs, node_logits
+
+    def adjacency_reconstruction(self, z_pool, batch_size, data, dataset):
+        from src.utils.generation_utils import get_graph_encounter_meta_data, find_connected_nodes
+
+        N = self.adj_decoder.largest_encounter_size
+        adj_true_batch = torch.zeros(batch_size, N, N, device=z_pool.device)
+
+        for graph_id in range(batch_size):
+            encounter_meta_data_struct = get_graph_encounter_meta_data(data[graph_id], dataset)
+            last_encounter_batch_id = encounter_meta_data_struct["last_encounter_batch_id"]
+
+            G = nx.Graph()
+            G.add_edges_from(data[graph_id].edge_index.t().tolist())
+
+            last_encounter_nodes = find_connected_nodes(G, last_encounter_batch_id)
+            G_sub = G.subgraph(last_encounter_nodes).copy()
+            n = len(G_sub.nodes)
+            node_id_map = {nid: i for i, nid in enumerate(G_sub.nodes)}
+
+            for u, v in G_sub.edges:
+                adj_true_batch[graph_id, node_id_map[u], node_id_map[v]] = 1
+        return adj_true_batch
+
+    def unroll_encounter_teacher_forcing(self, z_pool, graph_counter_id, label_vector_per_encounter, total_loss,
+                                         data_batch, dataset):
+        h_struct = self.init_structure_mlp(z_pool[graph_counter_id])
+
+        if torch.isnan(h_struct).any():
+            print(f"NaN detected in hidden state initialization for graph {graph_counter_id}")
+            return total_loss, [], []
+
+        encounter_list = list(label_vector_per_encounter.items())
+        num_encounters = len(encounter_list)
+
+        node_type_losses = []
+        successor_losses = []
+        label_mlp_inputs = []
+
+        for step_idx in range(num_encounters + 1):
+            is_last = (step_idx == num_encounters)
+
+            node_type_logits = self.node_type_mlp(h_struct).unsqueeze(0)
+            node_type_target = torch.tensor(
+                [1 if is_last else 0],
+                device=h_struct.device,
+                dtype=torch.long
+            )
+
+            node_type_loss = F.cross_entropy(node_type_logits, node_type_target)
+            node_type_losses.append(node_type_loss)
+            total_loss += node_type_loss
+
+            if is_last:
+                break
+
+            if step_idx == 0:
+                label_emb = torch.zeros(self.encoder.latent_dim, device=h_struct.device)
+            else:
+                _, prev_label_vector = encounter_list[step_idx - 1]
+                label_emb = self.label_embedding(prev_label_vector)
+
+            z_patient = z_pool[graph_counter_id].squeeze()
+            x_node = label_emb
+
+            h_struct_new, _ = self.structure_gru(
+                x_node.unsqueeze(0).unsqueeze(0),
+                h_struct.unsqueeze(0).unsqueeze(0)
+            )
+            h_struct_new = self.structure_gru_norm(h_struct_new)
+            h_struct = h_struct_new.squeeze(0).squeeze(0)
+
+            encounter_name, encounter_label_vector = encounter_list[step_idx]
+
+            label_mlp_inputs.append(h_struct.detach().clone())
+
+            successor_logits = self.label_mlp(h_struct)
+
+            if step_idx == 0:
+                all_probs = []
+                all_targets = []
+
+            probs = torch.sigmoid(successor_logits).detach().cpu()
+            targets = encounter_label_vector.detach().cpu()
+            all_probs.append(probs)
+            all_targets.append(targets)
+
+            if torch.isnan(successor_logits).any():
+                print(f"NaN in successor_logits at step {step_idx}")
+                return total_loss, node_type_losses, successor_losses
+
+            successor_loss = F.binary_cross_entropy_with_logits(
+                successor_logits,
+                encounter_label_vector
+            )
+
+            if torch.isnan(successor_loss):
+                print(f"NaN in successor_loss at step {step_idx}")
+                return total_loss, node_type_losses, successor_losses
+
+            successor_losses.append(successor_loss)
+            total_loss += successor_loss
+
+            if torch.isnan(h_struct).any():
+                print(f"NaN in hidden state after GRU at step {step_idx}")
+                print(f"x_node stats: min={x_node.min():.4f}, max={x_node.max():.4f}")
+                return total_loss, node_type_losses, successor_losses
+
+        if graph_counter_id == 0 and 'all_probs' in locals() and len(all_probs) > 1:
+            probs_mat = torch.stack(all_probs)
+            targets_mat = torch.stack(all_targets)
+
+            mean_pred = probs_mat.mean(dim=0)
+            true_freq = targets_mat.float().mean(dim=0)
+
+            corr = torch.corrcoef(torch.stack([mean_pred, true_freq]))[0, 1].item()
+
+            print("\n📊 FREQUENCY BASELINE CHECK:")
+            print(f"  corr(mean_pred, true_freq): {corr:.4f}")
+
+            top_pred = mean_pred.topk(10).indices.tolist()
+            top_true = true_freq.topk(10).indices.tolist()
+
+            print(f"  top predicted classes: {top_pred}")
+            print(f"  top true-frequency classes: {top_true}")
+
+        if graph_counter_id == 0 and len(label_mlp_inputs) > 1:
+            import numpy as np
+            stacked = torch.stack(label_mlp_inputs)
+            per_dim_std = stacked.std(dim=0)
+            active_varying = (per_dim_std > 1e-4).sum().item()
+            total_dims = stacked.shape[1]
+
+            cos_sims = []
+            for i in range(len(label_mlp_inputs) - 1):
+                cos = F.cosine_similarity(
+                    label_mlp_inputs[i].unsqueeze(0),
+                    label_mlp_inputs[i + 1].unsqueeze(0)
+                ).item()
+                cos_sims.append(cos)
+
+            print(f"\n📐 LABEL_MLP INPUT DIVERSITY "
+                  f"[Epoch {self.current_epoch} Step {self.current_step}] "
+                  f"({len(label_mlp_inputs)} steps):")
+            print(f"   dims varying (std>1e-4): {active_varying}/{total_dims}")
+            print(f"   mean cos_sim: {np.mean(cos_sims):.4f}")
+
+        if self.training and graph_counter_id == 0 and len(successor_losses) > 1:
+            import numpy as np
+            grads_per_step = []
+            for s_loss in successor_losses:
+                grad = torch.autograd.grad(
+                    s_loss, self.label_mlp[-1].weight,
+                    retain_graph=True
+                )[0]
+                grads_per_step.append(grad.detach().clone())
+
+            stacked_grads = torch.stack(grads_per_step)
+            grad_sum = stacked_grads.sum(dim=0)
+            grad_abs_sum = stacked_grads.abs().sum(dim=0)
+            cancellation = grad_sum.abs() / (grad_abs_sum + 1e-8)
+
+            print(f"⚔️  GRADIENT CANCELLATION ({len(successor_losses)} steps):")
+            print(f"   survival ratio: {cancellation.mean():.4f}")
+            print(f"   cancellation >50%: "
+                  f"{(cancellation < 0.5).float().mean() * 100:.1f}%")
+
+        if graph_counter_id == 0:
+            avg_node_type_loss = (
+                sum(node_type_losses) / len(node_type_losses)
+                if node_type_losses else torch.tensor(0.0, device=h_struct.device)
+            )
+            avg_successor_loss = (
+                sum(successor_losses) / len(successor_losses)
+                if successor_losses else torch.tensor(0.0, device=h_struct.device)
+            )
+
+            print(
+                f"[DEBUG] encounters={num_encounters} | "
+                f"avg node_type loss={avg_node_type_loss:.4f} | "
+                f"avg successor loss={avg_successor_loss:.4f}"
+            )
+
+        return total_loss, node_type_losses, successor_losses
+
+    def unroll_encounter(self, z_pool, graph_counter_id, label_vector_per_encounter, total_loss):
+        h_prev = self.init_mlp(z_pool[graph_counter_id])
+
+        if torch.isnan(h_prev).any():
+            print(f"NaN detected in h_prev initialization for graph {graph_counter_id}")
+            return total_loss
+
+        for encounter_name, encounter_label_vector in label_vector_per_encounter.items():
+            z_t = self.z_mlp(h_prev)
+
+            pred_logits = self.label_mlp(h_prev)
+            total_loss += F.binary_cross_entropy_with_logits(pred_logits, encounter_label_vector)
+
+            h_t, _ = self.dec_gru(z_t.unsqueeze(0).unsqueeze(0), h_prev.unsqueeze(0).unsqueeze(0))
+            h_prev = h_t.squeeze(0).squeeze(0)
+        return total_loss
+
+    def loss(self, data_batch, batch, labels, context, beta=0.005, lambda_feat=0.00, dataset=None, label_map=None):
+
+        mu_q_pool, logstd_q_pool, mu_q_local, logstd_q_local = self.encoder(data_batch.x, data_batch.edge_index,
+                                                                            data_batch, batch, context, dataset)
+
+        embeddings_struct = self.get_embeddings(mu_q_pool, logstd_q_pool, mu_q_local, logstd_q_local)
+        z_pool = embeddings_struct["z_pool"]
+        z = embeddings_struct["z_local"]
+        logvar_q_pool = embeddings_struct["logvar_q_pool"]
+
+        batch_size, node_labels = self.get_training_labels(batch, label_map, data_batch, z_pool)
+
+        total_loss = 0
+        total_steps = 0
+
+        all_node_type_losses = []
+        all_successor_losses = []
+
+        for graph_counter_id, graph_id in enumerate(data_batch.meta_id):
+            data_object_single = data_batch[graph_counter_id]
+
+            label_vector_per_encounter = dataset.meta[graph_id.item()]["y_hat_batch_all_encs"]
+
+            total_loss, nt_losses, s_losses = self.unroll_encounter_teacher_forcing(
+                z_pool,
+                graph_counter_id,
+                label_vector_per_encounter,
+                total_loss,
+                data_batch,
+                dataset
+            )
+
+            all_node_type_losses.extend(nt_losses)
+            all_successor_losses.extend(s_losses)
+
+        if self.training and len(all_node_type_losses) > 0:
+            node_type_loss_agg = (
+                torch.stack(all_node_type_losses).mean()
+                if all_node_type_losses else torch.tensor(0., device=z_pool.device)
+            )
+            successor_loss_agg = (
+                torch.stack(all_successor_losses).mean()
+                if all_successor_losses else torch.tensor(0., device=z_pool.device)
+            )
+
+            kl_loss_temp = -0.5 * torch.sum(
+                1 + logvar_q_pool - mu_q_pool.pow(2) - logvar_q_pool.exp()
+            ) / batch_size
+
+            loss_terms = {
+                "hazard": node_type_loss_agg,
+                "successor": successor_loss_agg,
+                "kl": beta * kl_loss_temp
+            }
+
+            if self.current_step % 10 == 0 and successor_loss_agg.item() > 0:
+                print("\n" + "-" * 60)
+                print(f"SUCCESSOR GRAD FLOW DEBUG [Epoch {self.current_epoch}, Step {self.current_step}]")
+                print("-" * 60)
+
+                grad_label = torch.autograd.grad(
+                    successor_loss_agg,
+                    self.label_mlp[-1].weight,
+                    retain_graph=True,
+                    allow_unused=True
+                )[0]
+
+                label_grad_norm = grad_label.norm().item() if grad_label is not None else 0.0
+                print(f"label_mlp[-1].weight grad norm: {label_grad_norm:.6f}")
+
+                grad_z = torch.autograd.grad(
+                    successor_loss_agg,
+                    z_pool,
+                    retain_graph=True,
+                    allow_unused=True
+                )[0]
+
+                z_grad_norm = grad_z.norm().item() if grad_z is not None else 0.0
+                print(f"z_pool grad norm:               {z_grad_norm:.6f}")
+
+                grad_mu, grad_logstd = torch.autograd.grad(
+                    successor_loss_agg,
+                    [mu_q_pool, logstd_q_pool],
+                    retain_graph=True,
+                    allow_unused=True
+                )
+
+                mu_grad_norm = grad_mu.norm().item() if grad_mu is not None else 0.0
+                logstd_grad_norm = grad_logstd.norm().item() if grad_logstd is not None else 0.0
+
+                print(f"mu_q_pool grad norm:            {mu_grad_norm:.6f}")
+                print(f"logstd_q_pool grad norm:        {logstd_grad_norm:.6f}")
+
+                if label_grad_norm > 0:
+                    print(f"z / label grad ratio:           {z_grad_norm / (label_grad_norm + 1e-8):.6f}")
+
+                if z_grad_norm > 0:
+                    print(f"mu / z grad ratio:              {mu_grad_norm / (z_grad_norm + 1e-8):.6f}")
+                    print(f"logstd / z grad ratio:          {logstd_grad_norm / (z_grad_norm + 1e-8):.6f}")
+
+                print("-" * 60 + "\n")
+            grad_norms = {}
+            for name, L in loss_terms.items():
+                if L.item() > 0:
+                    grads = torch.autograd.grad(
+                        L,
+                        [mu_q_pool, logstd_q_pool],
+                        retain_graph=True,
+                        allow_unused=True
+                    )
+                    grad_norms[name] = sum(g.norm().item() for g in grads if g is not None)
+                else:
+                    grad_norms[name] = 0.0
+
+            if self.training and self.current_step > 10 and self.current_step % 10 == 0:
+                current_weights = {
+                    "hazard": 3.0,
+                    "successor": 10.0,
+                    "kl": max(beta, 1e-8)
+                }
+
+                grad_norms_unweighted = {
+                    name: grad_norms[name] / current_weights[name]
+                    for name in grad_norms
+                }
+
+                total_grad = sum(grad_norms_unweighted.values()) + 1e-8
+                target_influence = total_grad / 4
+
+                w_hazard_ec = target_influence / (grad_norms_unweighted["hazard"] + 1e-8)
+                w_successor_ec = target_influence / (grad_norms_unweighted["successor"] + 1e-8)
+                w_kl_ec = target_influence / (grad_norms_unweighted["kl"] + 1e-8)
+
+                print("\n🎯 EQUAL CONTRIBUTION ANALYSIS:")
+                print(f"Target influence: {target_influence:.2f}")
+                print(f" hazard: EC={w_hazard_ec:.2f} (current={3.0:.1f})")
+                print(f" successor: EC={w_successor_ec:.2f} (current={100.0:.1f})")
+                print(f" kl (β): EC={w_kl_ec:.4f} (current={beta:.4f})")
+
+            if self.gradient_tracking_enabled:
+                self.gradient_influence_history["step"].append(self.current_step)
+                self.gradient_influence_history["epoch"].append(self.current_epoch)
+                self.gradient_influence_history["hazard_grad"].append(grad_norms.get("hazard", 0.0))
+                self.gradient_influence_history["successor_grad"].append(grad_norms.get("successor", 0.0))
+                self.gradient_influence_history["kl_grad"].append(grad_norms.get("kl", 0.0))
+                self.gradient_influence_history["hazard_loss"].append(loss_terms["hazard"].item())
+                self.gradient_influence_history["successor_loss"].append(loss_terms["successor"].item())
+                self.gradient_influence_history["kl_loss"].append(loss_terms["kl"].item())
+                self.gradient_influence_history["mu_norm"].append(mu_q_pool.norm().item())
+                self.gradient_influence_history["logstd_mean"].append(logstd_q_pool.mean().item())
+                self.gradient_influence_history["logstd_std"].append(logstd_q_pool.std().item())
+                self.gradient_influence_history["beta"].append(beta)
+
+            print("\n" + "=" * 60)
+            print(f"POSTERIOR GRADIENT INFLUENCE [Epoch {self.current_epoch}, Step {self.current_step}]")
+            print("=" * 60)
+
+            for name in ["hazard", "successor", "kl"]:
+                print(f"{name:12s}: grad_norm={grad_norms[name]:8.4f}  loss_value={loss_terms[name].item():8.4f}")
+
+            if self.current_step % 20 == 0:
+                successor_loss_agg.backward(retain_graph=True)
+
+                final_layer = self.label_mlp[-1]
+                grad_per_label = final_layer.weight.grad.norm(dim=0)
+                num_classes = grad_per_label.shape[0]
+
+                threshold = 1e-6
+                active_labels = (grad_per_label > threshold).sum().item()
+
+                top_k = min(50, num_classes // 2)
+                bottom_k = max(1, num_classes - top_k)
+
+                print(f"\n📊 GRADIENT SPARSITY ({num_classes} classes):")
+                print(f"  Labels with grad > {threshold}: {active_labels}/{num_classes}")
+                print(f"  Mean grad (all):     {grad_per_label.mean():.8f}")
+                print(f"  Mean grad (top {top_k}):  {grad_per_label.topk(top_k)[0].mean():.8f}")
+                print(f"  Mean grad (bottom {bottom_k}): {grad_per_label.topk(bottom_k, largest=False)[0].mean():.8f}")
+
+                final_layer.weight.grad = None
+
+
+            print("\nPosterior Statistics:")
+            print(f"  mu_q_pool norm:     {mu_q_pool.norm().item():.4f}")
+            print(f"  logstd_q_pool mean: {logstd_q_pool.mean().item():.4f}")
+            print(f"  logstd_q_pool std:  {logstd_q_pool.std().item():.4f}")
+            print(f"  beta (current):     {beta:.6f}")
+            print("=" * 60 + "\n")
+
+        feature_loss = total_loss
+
+        kl_loss = -0.5 * torch.sum(
+            1 + logvar_q_pool - mu_q_pool.pow(2) - logvar_q_pool.exp()
+        ) / batch_size
+
+        kl_per_graph = kl_loss.item() / batch_size
+        print(f"KL per graph: {kl_per_graph:.2f}")
+        print(f"KL per latent dim: {kl_per_graph / self.encoder.latent_dim:.4f}")
+
+        loss = lambda_feat * feature_loss + beta * kl_loss
+
+        return loss, kl_loss, feature_loss
+
+    def train_step_pyg(self, optimizer, context, beta, step_counter, batches=None, lambda_prior=0.5, dataset=None,
+                       device="cpu"):
+        graph_utils = Supervised_utils()
+
+
+        label_to_idx = {v: k for k, v in dataset.id_to_labels_map.items()}
+
+        for data in batches:
+            data = data.to(device)
+            if context is not None:
+                context = context.to(device)
+
+            self.train()
+            optimizer.zero_grad()
+            batch_readout_labels = data.batch
+            graph_labels = data.graph_label
+
+            loss, kl_loss, feature_loss = self.loss(data, batch_readout_labels, graph_labels, context, beta,
+                                                                lambda_prior, dataset=dataset, label_map=label_to_idx)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=0.5)
+            optimizer.step()
+
+            self.current_step += 1
+
+        return loss.item(), kl_loss, feature_loss
+
+    def train_step(self, optimizer, context, beta, step_counter, batches=None, lambda_prior=0.1):
+        graph_utils = Supervised_utils()
+        for counter_id, batch_idx in enumerate(batches):
+            batch = batches[batch_idx]
+            data = batch["data"]
+
+            self.train()
+            optimizer.zero_grad()
+
+            batch_readout_labels = torch.tensor(graph_utils.get_readout_mapping(batch))
+
+            labels = batch["graph_labels"]
+
+            loss, recon_loss, kl_loss, feature_loss = self.loss(data, batch_readout_labels, labels, context, beta,
+                                                                lambda_prior)
+            loss.backward()
+            optimizer.step()
+        return loss.item(), recon_loss, kl_loss, feature_loss
+
+    @torch.no_grad()
+    def test_step(self, data, context, lambda_prior=0.1, dataset=None):
+        self.eval()
+        mu_q_pool, logstd_q_pool, mu_q, logstd_q = self.encoder(data.x, data.edge_index, data, data.batch, context)
+        logvar_q = 2 * logstd_q
+        logvar_q_pool = 2 * logstd_q_pool
+        z = self.reparametrize(mu_q, logstd_q)
+
+        print(data.pos_edge_label_index.shape)
+        print(data.neg_edge_label_index.shape)
+
+        all_labels = [label for labels_list in dataset.all_labels_per_type.values() for label in labels_list]
+        unique_labels = set(all_labels)
+        label_to_idx = {label: i for i, label in enumerate(unique_labels)}
+
+        loss, kl_loss, feature_loss = self.loss(data, data.batch, data.graph_label, context, 0.001,
+                                                            lambda_prior, dataset=dataset, label_map=label_to_idx)
+
+        return loss.item()
+
+    def make_beta_schedule(self, n_iter, n_cycle=4, ratio=0.5, start=0.0, stop=1.0, mode="cyclic", fixed_beta=0.005):
+        if mode == "cyclic":
+            L = np.ones(n_iter) * stop
+            period = n_iter / n_cycle
+            step = (stop - start) / (period * ratio)
+            for c in range(n_cycle):
+                v, i = start, 0
+                while v <= stop and int(i + c * period) < n_iter:
+                    L[int(i + c * period)] = v
+                    v += step
+                    i += 1
+            return L
+        elif mode == "static":
+            return np.ones(n_iter) * fixed_beta
+
+    def get_true_adjacency_for_encounter(self, data, encounter_name, dataset):
+        from src.utils.generation_utils import find_connected_nodes
+        meta = dataset.meta[data.meta_id.item()]
+        encounter_id_dict = meta["encounter_id_dict"]
+        encounter_batch_id = encounter_id_dict[encounter_name]
+
+        G = nx.Graph()
+        G.add_edges_from(data.edge_index.t().tolist())
+
+        connected_nodes = find_connected_nodes(G, encounter_batch_id)
+        G_sub = G.subgraph(connected_nodes).copy()
+
+        successor_nodes = [n for n in G_sub.nodes() if n != encounter_batch_id]
+
+        if len(successor_nodes) < 1:
+            empty_edges = torch.empty((2, 0), dtype=torch.long, device=data.x.device)
+            return empty_edges, empty_edges, 0
+
+        all_nodes = [encounter_batch_id] + successor_nodes
+        node_to_idx = {nid: i for i, nid in enumerate(all_nodes)}
+        num_total_nodes = len(all_nodes)
+
+        pos_edge_list = []
+        for u, v in G_sub.edges():
+            i, j = node_to_idx[u], node_to_idx[v]
+            if i < j:
+                pos_edge_list.append([i, j])
+
+        if not pos_edge_list:
+            pos_edges = torch.empty((2, 0), dtype=torch.long, device=data.x.device)
+            neg_edges = torch.empty((2, 0), dtype=torch.long, device=data.x.device)
+            return pos_edges, neg_edges, num_total_nodes
+
+        pos_edges = torch.tensor(pos_edge_list, dtype=torch.long, device=data.x.device).t()
+
+        num_pos = pos_edges.shape[1]
+        neg_edge_list = []
+
+        edge_set = set()
+        for i, j in pos_edge_list:
+            edge_set.add((i, j))
+            edge_set.add((j, i))
+
+        max_attempts = num_pos * 20
+        attempts = 0
+
+        while len(neg_edge_list) < num_pos and attempts < max_attempts:
+            i = torch.randint(0, num_total_nodes, (1,)).item()
+            j = torch.randint(0, num_total_nodes, (1,)).item()
+
+            if i != j:
+                edge = (min(i, j), max(i, j))
+                if edge not in edge_set:
+                    neg_edge_list.append(list(edge))
+                    edge_set.add(edge)
+
+            attempts += 1
+
+        if not neg_edge_list:
+            neg_edges = torch.empty((2, 0), dtype=torch.long, device=data.x.device)
+        else:
+            neg_edges = torch.tensor(neg_edge_list, dtype=torch.long, device=data.x.device).t()
+
+        return pos_edges, neg_edges, num_total_nodes
+
+    def get_node_types_for_encounter(self, data, encounter_name, dataset):
+        from src.utils.generation_utils import find_connected_nodes
+
+        meta = dataset.meta[data.meta_id.item()]
+        encounter_id_dict = meta["encounter_id_dict"]
+        encounter_batch_id = encounter_id_dict[encounter_name]
+
+        G = nx.Graph()
+        G.add_edges_from(data.edge_index.t().tolist())
+
+        connected_nodes = find_connected_nodes(G, encounter_batch_id)
+
+        successor_nodes = [n for n in connected_nodes if n != encounter_batch_id]
+
+        if len(successor_nodes) < 1:
+            return torch.tensor([-1], dtype=torch.long, device=data.x.device)
+
+        all_nodes = [encounter_batch_id] + successor_nodes
+
+        node_types = []
+        for node_id in all_nodes:
+            if node_id == encounter_batch_id:
+                node_types.append(-1)
+            else:
+                label_idx = data.y_hat[node_id].item()
+                node_types.append(label_idx)
+
+        return torch.tensor(node_types, dtype=torch.long, device=data.x.device)
+
+
+    def print_gradient_influence_summary(self):
+        if not self.gradient_influence_history["step"]:
+            print("No gradient influence data collected yet.")
+            return
+
+        print("\n" + "=" * 80)
+        print("GRADIENT INFLUENCE SUMMARY (Training Statistics)")
+        print("=" * 80)
+
+        components = ["hazard", "successor", "adjacency", "kl"]
+
+        print(f"\n{'Component':<15} {'Mean Grad':<12} {'Max Grad':<12} {'Min Grad':<12} {'Std Grad':<12}")
+        print("-" * 80)
+
+        for comp in components:
+            grad_key = f"{comp}_grad"
+            grads = np.array(self.gradient_influence_history[grad_key])
+
+            if len(grads) > 0:
+                print(f"{comp:<15} {grads.mean():<12.4f} {grads.max():<12.4f} "
+                      f"{grads.min():<12.4f} {grads.std():<12.4f}")
+
+        print("\n" + "-" * 80)
+        print("Posterior Statistics Evolution:")
+        print("-" * 80)
+
+        mu_norms = np.array(self.gradient_influence_history["mu_norm"])
+        logstd_means = np.array(self.gradient_influence_history["logstd_mean"])
+        betas = np.array(self.gradient_influence_history["beta"])
+
+        print(f"{'Metric':<20} {'Initial':<12} {'Final':<12} {'Mean':<12} {'Std':<12}")
+        print("-" * 80)
+        print(f"{'mu_norm':<20} {mu_norms[0]:<12.4f} {mu_norms[-1]:<12.4f} "
+              f"{mu_norms.mean():<12.4f} {mu_norms.std():<12.4f}")
+        print(f"{'logstd_mean':<20} {logstd_means[0]:<12.4f} {logstd_means[-1]:<12.4f} "
+              f"{logstd_means.mean():<12.4f} {logstd_means.std():<12.4f}")
+        print(f"{'beta':<20} {betas[0]:<12.6f} {betas[-1]:<12.6f} "
+              f"{betas.mean():<12.6f} {betas.std():<12.6f}")
+
+        print("\n" + "-" * 80)
+        print("Dominance Analysis (Which loss shapes z most?):")
+        print("-" * 80)
+
+        mid_point = len(self.gradient_influence_history["step"]) // 2
+
+        avg_grads = {}
+        for comp in components:
+            grad_key = f"{comp}_grad"
+            grads = np.array(self.gradient_influence_history[grad_key][mid_point:])
+            avg_grads[comp] = grads.mean() if len(grads) > 0 else 0.0
+
+        sorted_comps = sorted(avg_grads.items(), key=lambda x: x[1], reverse=True)
+
+        total_grad = sum(avg_grads.values())
+        for comp, grad in sorted_comps:
+            percentage = (grad / total_grad * 100) if total_grad > 0 else 0
+            print(f"{comp:<15} avg_grad={grad:<12.4f}  ({percentage:>5.1f}% of total)")
+
+        print("=" * 80 + "\n")
+
+    def save_gradient_influence_history(self, filepath="gradient_influence_history.csv"):
+        import csv
+
+        if not self.gradient_influence_history["step"]:
+            print("No gradient influence data to save.")
+            return
+
+        keys = list(self.gradient_influence_history.keys())
+
+        with open(filepath, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(keys)
+            num_rows = len(self.gradient_influence_history["step"])
+            for i in range(num_rows):
+                row = [self.gradient_influence_history[key][i] for key in keys]
+                writer.writerow(row)
+
+        print(f"Gradient influence history saved to {filepath}")
+
+    def plot_gradient_influence_evolution(self, save_path=None):
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            print("matplotlib not available. Install with: pip install matplotlib")
+            return
+
+        if not self.gradient_influence_history["step"]:
+            print("No gradient influence data to plot.")
+            return
+
+        steps = np.array(self.gradient_influence_history["step"])
+        epochs = np.array(self.gradient_influence_history["epoch"])
+
+        fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+        fig.suptitle('Gradient Influence Evolution During Training', fontsize=16)
+
+        ax1 = axes[0, 0]
+        ax1.plot(steps, self.gradient_influence_history["hazard_grad"], label='Hazard', alpha=0.7)
+        ax1.plot(steps, self.gradient_influence_history["successor_grad"], label='Successor', alpha=0.7)
+        ax1.plot(steps, self.gradient_influence_history["adjacency_grad"], label='Adjacency', alpha=0.7)
+        ax1.plot(steps, self.gradient_influence_history["kl_grad"], label='KL', alpha=0.7)
+        ax1.set_xlabel('Training Step')
+        ax1.set_ylabel('Gradient Norm')
+        ax1.set_title('Gradient Influence on Posterior')
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+
+        ax2 = axes[0, 1]
+        ax2.plot(steps, self.gradient_influence_history["hazard_loss"], label='Hazard', alpha=0.7)
+        ax2.plot(steps, self.gradient_influence_history["successor_loss"], label='Successor', alpha=0.7)
+        ax2.plot(steps, self.gradient_influence_history["adjacency_loss"], label='Adjacency', alpha=0.7)
+        ax2.plot(steps, self.gradient_influence_history["kl_loss"], label='KL', alpha=0.7)
+        ax2.set_xlabel('Training Step')
+        ax2.set_ylabel('Loss Value')
+        ax2.set_title('Loss Components Evolution')
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+
+        ax3 = axes[1, 0]
+        ax3_twin = ax3.twinx()
+
+        ax3.plot(steps, self.gradient_influence_history["mu_norm"],
+                 label='mu norm', color='blue', alpha=0.7)
+        ax3_twin.plot(steps, self.gradient_influence_history["logstd_mean"],
+                      label='logstd mean', color='red', alpha=0.7)
+
+        ax3.set_xlabel('Training Step')
+        ax3.set_ylabel('mu_norm', color='blue')
+        ax3_twin.set_ylabel('logstd_mean', color='red')
+        ax3.set_title('Posterior Statistics')
+        ax3.grid(True, alpha=0.3)
+        ax3.tick_params(axis='y', labelcolor='blue')
+        ax3_twin.tick_params(axis='y', labelcolor='red')
+
+        ax4 = axes[1, 1]
+        ax4_twin = ax4.twinx()
+
+        ax4.plot(steps, self.gradient_influence_history["beta"],
+                 label='Beta', color='purple', alpha=0.7, linewidth=2)
+        ax4.set_ylabel('Beta', color='purple')
+        ax4.tick_params(axis='y', labelcolor='purple')
+
+        hazard_grads = np.array(self.gradient_influence_history["hazard_grad"])
+        successor_grads = np.array(self.gradient_influence_history["successor_grad"])
+        adj_grads = np.array(self.gradient_influence_history["adjacency_grad"])
+
+        total_grads = hazard_grads + successor_grads + adj_grads + 1e-8
+
+        ax4_twin.plot(steps, successor_grads / total_grads,
+                      label='Successor %', alpha=0.7, linestyle='--')
+        ax4_twin.plot(steps, adj_grads / total_grads,
+                      label='Adjacency %', alpha=0.7, linestyle='--')
+        ax4_twin.plot(steps, hazard_grads / total_grads,
+                      label='Hazard %', alpha=0.7, linestyle='--')
+
+        ax4.set_xlabel('Training Step')
+        ax4_twin.set_ylabel('Relative Influence')
+        ax4.set_title('Beta Schedule & Relative Gradient Influence')
+        ax4_twin.legend(loc='upper right')
+        ax4.grid(True, alpha=0.3)
+
+        plt.tight_layout()
+
+        if save_path:
+            plt.savefig(save_path, dpi=300, bbox_inches='tight')
+            print(f"Plot saved to {save_path}")
+        else:
+            plt.show()
+
+    def set_epoch(self, epoch):
+        self.current_epoch = epoch
+
+    def generate_sequence(model, data_batch, context, random_sample=False,
+                                               dataset=None, max_encounters=50):
+        import torch
+
+        model.eval()
+        device = next(model.parameters()).device
+        data_batch = data_batch.to(device)
+
+        encoder_type = "Unknown"
+        if hasattr(model.encoder, 'transformer_pool'):
+            encoder_type = "Transformer (attention model)"
+        elif hasattr(model.encoder, 'encounter_gru_encoder'):
+            encoder_type = "2-level GRU (loss_skip model)"
+
+        print(f"\n{'=' * 70}")
+        print(f"GENERATION WITH: {encoder_type}")
+        print(f"{'=' * 70}")
+
+        with torch.no_grad():
+            if not random_sample:
+                mu_q_pool, logstd_q_pool, _, _ = model.encoder(
+                    data_batch.x, data_batch.edge_index, data_batch,
+                    data_batch.batch, context, dataset
+                )
+                z_pool = model.reparametrize(mu_q_pool, logstd_q_pool)
+            else:
+                latent_dim = model.encoder.latent_dim
+                batch_size = data_batch.num_graphs
+                z_pool = torch.randn(batch_size, latent_dim).to(device)
+
+            print(f"z_pool shape: {z_pool.shape}")
+            print(f"Batch size: {data_batch.num_graphs}")
+
+            graphs_sequence_batch = []
+
+            for graph_counter_id, graph_id in enumerate(data_batch.meta_id):
+                print(f"\n{'=' * 60}")
+                print(f"Processing Graph {graph_counter_id} (ID: {graph_id.item()})")
+                print(f"{'=' * 60}")
+
+                data_object_single = data_batch[graph_counter_id]
+                label_vectors_per_encounter = dataset.meta[graph_id.item()]["y_hat_batch_all_encs"]
+
+                print(f"Ground truth encounters: {len(label_vectors_per_encounter)}")
+
+                encounter_graphs = []
+
+                h_struct = model.init_structure_mlp(z_pool[graph_counter_id])
+
+                print(f"h_struct shape after init: {h_struct.shape}")
+                print(f"h_struct stats: min={h_struct.min():.4f}, max={h_struct.max():.4f}, mean={h_struct.mean():.4f}")
+
+                encounter_idx = 0
+                while encounter_idx < max_encounters:
+                    print(f"\n--- Encounter {encounter_idx} ---")
+
+                    node_type_logits = model.node_type_mlp(h_struct)
+                    node_type_probs = torch.softmax(node_type_logits, dim=-1)
+
+                    p_end = node_type_probs[1].item()
+                    if p_end > 0.5:
+                        break
+
+
+
+
+                    if encounter_idx == 0:
+                        label_emb = torch.zeros(model.encoder.latent_dim, device=h_struct.device)
+                    else:
+                        prev_edges, prev_node_types = encounter_graphs[-1]
+                        prev_label_vector = prev_node_types.float().to(device)
+                        label_emb = model.label_embedding(prev_label_vector)
+
+                    z_patient = z_pool[graph_counter_id].squeeze()
+                    x_node = model.decoder_step_token + label_emb + z_patient
+
+                    print(f"x_node shape: {x_node.shape}")
+                    print(f"label_emb norm: {label_emb.norm().item():.4f}")
+
+                    h_struct_new, _ = model.structure_gru(
+                        x_node.unsqueeze(0).unsqueeze(0),
+                        h_struct.unsqueeze(0).unsqueeze(0)
+                    )
+                    h_struct_new = model.structure_gru_norm(h_struct_new)
+                    h_struct = h_struct_new.squeeze(0).squeeze(0)
+
+                    if hasattr(model, 'skip_connections') and model.skip_connections:
+                        if encounter_idx % model.skip_interval == 0 and encounter_idx > 0:
+                            h_struct = h_struct + model.skip_weight * z_patient
+                            print(f"[SKIP] Encounter {encounter_idx}: z re-injected")
+
+                    print(f"h_struct after GRU: min={h_struct.min():.4f}, max={h_struct.max():.4f}")
+
+                    if hasattr(model, 'query_generator'):
+                        first_layer = model.query_generator.mlp[0]
+                        expected_input_dim = first_layer.in_features
+                        h_struct_dim = h_struct.shape[-1]
+
+                        if expected_input_dim == h_struct_dim:
+                            query_input = h_struct
+                        else:
+                            query_input = torch.cat([h_struct, z_patient], dim=-1)
+
+                        query = model.query_generator(query_input)
+                        code_embeddings = model.code_memory()
+                        similarities = (query @ code_embeddings.t()).squeeze()
+
+                        k = 15
+                        topk_scores, topk_indices = similarities.topk(k)
+
+                        probs = torch.zeros_like(similarities)
+                        probs[topk_indices] = torch.sigmoid(topk_scores)
+
+
+                        if encounter_idx == 0 and graph_counter_id == 0:
+                            print(f"[RETRIEVAL MODE - Top-K]")
+                            print(f"  K={k}")
+                            print(f"  Top-5 similarities: {similarities.topk(5)[0].detach().cpu().numpy()}")
+                            print(f"  Codes above threshold: {(probs > 0.5).sum().item()}")
+
+                    elif hasattr(model, 'moe_predictor'):
+                        pred_logits, _ = model.moe_predictor(h_struct, z_pool[graph_counter_id])
+                    elif hasattr(model, 'z_augmented') and model.z_augmented:
+                        combined = torch.cat([h_struct, z_patient], dim=-1)
+                        pred_logits = model.label_mlp(combined)
+                    elif hasattr(model, 'skip_connections'):
+                        combined = torch.cat([h_struct, z_patient], dim=-1)
+                        pred_logits = model.label_mlp(combined)
+                    else:
+                        pred_logits = model.label_mlp(h_struct)
+
+                    if not hasattr(model, 'query_generator'):
+                        print(f"pred_logits shape: {pred_logits.shape}")
+                        print(
+                            f"pred_logits stats: min={pred_logits.min():.4f}, max={pred_logits.max():.4f}, mean={pred_logits.mean():.4f}")
+
+                        probs = torch.sigmoid(pred_logits).squeeze()
+                        print(f"probs shape: {probs.shape}")
+                        print(f"probs stats: min={probs.min():.4f}, max={probs.max():.4f}, mean={probs.mean():.4f}")
+                        print(f"probs > 0.5: {(probs > 0.5).sum().item()} nodes")
+                        print(f"probs > 0.3: {(probs > 0.3).sum().item()} nodes")
+                        print(f"probs > 0.1: {(probs > 0.1).sum().item()} nodes")
+
+                    if encounter_idx < len(label_vectors_per_encounter):
+                        encounter_label_vector = list(label_vectors_per_encounter.values())[encounter_idx]
+                        num_nodes = len(torch.nonzero(encounter_label_vector))
+                        print(f"Using ground truth num_nodes: {num_nodes}")
+                    else:
+                        num_nodes = len(torch.nonzero(probs > 0.5))
+                        if num_nodes == 0:
+                            num_nodes = min(5, len(probs))
+                            print(f"No nodes above threshold, using fallback: {num_nodes}")
+                        else:
+                            print(f"Using threshold-based num_nodes: {num_nodes}")
+
+                    topk_vals, topk_idx = probs.topk(num_nodes)
+                    print(f"Top-{num_nodes} values: {topk_vals.detach().cpu().numpy()}")
+                    print(f"Top-{num_nodes} indices: {topk_idx.detach().cpu().numpy()}")
+
+                    node_types = torch.zeros_like(probs, dtype=torch.int)
+                    node_types[topk_idx] = 1
+                    print(f"Selected {node_types.sum().item()} nodes")
+
+                    z_encounter = model.z_mlp(h_struct)
+
+                    if hasattr(model, 'successor_type_embedding') and model.successor_type_embedding is not None:
+                        type_emb_dim = model.successor_type_embedding.embedding_dim
+                    else:
+                        type_emb_dim = 0
+
+                    z_nodes = []
+                    for node_idx in range(num_nodes):
+                        if node_idx == 0:
+                            node_base = z_encounter
+                            if type_emb_dim > 0:
+                                padding = torch.zeros(type_emb_dim, device=node_base.device)
+                                node_emb = torch.cat([node_base, padding], dim=-1)
+                            else:
+                                node_emb = node_base
+                            z_nodes.append(node_emb)
+                        else:
+                            node_base = model.node_embedding_generator(h_struct)
+
+                            predicted_type_idx = topk_idx[node_idx - 1] if node_idx - 1 < len(topk_idx) else topk_idx[0]
+
+                            if type_emb_dim > 0 and predicted_type_idx >= 0 and predicted_type_idx < model.successor_type_embedding.num_embeddings:
+                                type_emb = model.successor_type_embedding(predicted_type_idx)
+                                node_emb = torch.cat([node_base, type_emb], dim=-1)
+                            else:
+                                if type_emb_dim > 0:
+                                    padding = torch.zeros(type_emb_dim, device=node_base.device)
+                                    node_emb = torch.cat([node_base, padding], dim=-1)
+                                else:
+                                    node_emb = node_base
+
+                            z_nodes.append(node_emb)
+
+                    z_nodes = torch.stack(z_nodes)
+
+                    edges_list = []
+
+                    if num_nodes > 1:
+                        star_candidates = torch.stack([
+                            torch.zeros(num_nodes - 1, dtype=torch.long, device=device),
+                            torch.arange(1, num_nodes, dtype=torch.long, device=device)
+                        ])
+
+                        star_scores = model.edge_scorer(z_encounter, z_nodes, star_candidates, sigmoid=True)
+
+                        star_mask = star_scores > 0.5
+                        star_edges = star_candidates[:, star_mask]
+
+                        if star_edges.shape[1] > 0:
+                            edges_list.append(star_edges)
+                            edges_list.append(star_edges.flip(0))
+
+                    if num_nodes > 2:
+                        num_samples = min(20, (num_nodes - 1) * (num_nodes - 2) // 2)
+
+                        candidates_list = []
+                        for _ in range(num_samples):
+                            i = torch.randint(1, num_nodes, (1,), device=device).item()
+                            j = torch.randint(1, num_nodes, (1,), device=device).item()
+                            if i != j:
+                                candidates_list.append([min(i, j), max(i, j)])
+
+                        if candidates_list:
+                            succ_candidates = torch.tensor(
+                                candidates_list,
+                                dtype=torch.long,
+                                device=device
+                            ).t()
+
+                            succ_scores = model.edge_scorer(z_encounter, z_nodes, succ_candidates, sigmoid=True)
+
+                            succ_mask = succ_scores > 0.7
+                            succ_edges = succ_candidates[:, succ_mask]
+
+                            if succ_edges.shape[1] > 0:
+                                edges_list.append(succ_edges)
+                                edges_list.append(succ_edges.flip(0))
+
+                    if edges_list:
+                        edges = torch.cat(edges_list, dim=1).cpu()
+                    else:
+                        edges = torch.empty((2, 0), dtype=torch.long)
+
+                    print(f"Created {edges.shape[1]} edges")
+
+                    encounter_graphs.append((edges, node_types.cpu()))
+
+                    encounter_idx += 1
+
+                print(f"\n{'=' * 60}")
+                print(f"Graph {graph_counter_id} COMPLETE: Generated {len(encounter_graphs)} encounters")
+                print(f"{'=' * 60}\n")
+
+                graphs_sequence_batch.append(encounter_graphs)
+
+        return graphs_sequence_batch
+
